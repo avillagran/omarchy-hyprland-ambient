@@ -1,0 +1,424 @@
+#!/bin/bash
+# Checks ambient.so in a Hyprland that runs nowhere but here: nested in a
+# headless labwc, with its own runtime directory. Run it through
+# tools/verify, which starts the container; it refuses to run beside a
+# real session.
+#
+#   verify.sh <ambient.so> <omarchy-ambient checkout>
+set -u
+
+plugin=$(realpath "$1")
+ambient=$(realpath "$2")
+[[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} && -z ${WAYLAND_DISPLAY:-} ]] || {
+  echo "verify.sh runs only in the container (tools/verify)" >&2
+  exit 2
+}
+
+scratch=$(mktemp -d)
+export XDG_RUNTIME_DIR=$scratch/run HOME=$scratch/home
+mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$HOME"
+failures=0
+pids=()
+
+ok() { echo "ok   $*"; }
+bad() { echo "FAIL $*"; failures=$((failures + 1)); }
+check() {
+  local what=$1
+  shift
+  if "$@"; then ok "$what"; else bad "$what"; return 1; fi
+}
+
+cleanup() {
+  local pid
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+# The helpers, on the protocol code Ambient's build generates.
+tools=$(dirname "$0")
+make -s -C "$ambient" BUILD="$scratch/build" "$scratch/build/omarchy-ambient-layer.so" >/dev/null || exit 1
+cc -O1 -I"$scratch/build" "$tools/lock.c" "$scratch/build/ext-session-lock-v1.c" -lwayland-client -o "$scratch/lock" || exit 1
+cc -O1 -I"$scratch/build" "$tools/background.c" "$scratch/build/wlr-layer-shell-unstable-v1.c" "$scratch/build/xdg-shell.c" \
+  -lwayland-client -o "$scratch/background" || exit 1
+
+# A layer surface that lives until its stdin closes: start_layer <fd> <namespace> [layer]
+start_layer() {
+  local fd=$1
+  shift
+  mkfifo "$scratch/layer$fd"
+  "$scratch/background" "$@" <"$scratch/layer$fd" &
+  pids+=($!)
+  eval "exec $fd>\"\$scratch/layer$fd\""
+  for _ in $(seq 50); do hyprctl layers -j | grep -q "\"$1\"" && return 0; sleep .1; done
+  return 1
+}
+stop_layer() {
+  eval "exec $1>&-"
+  rm -f "$scratch/layer$1"
+  sleep .3
+}
+
+# The parent: headless, so nothing shows anywhere. Its file capabilities do
+# not survive a user namespace, a copy has none.
+cp /usr/bin/labwc "$scratch/labwc"
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=${RENDER_NODE:-/dev/dri/renderD128} \
+  "$scratch/labwc" >"$scratch/labwc.log" 2>&1 &
+pids+=($!)
+export WAYLAND_DISPLAY=wayland-0
+# The socket shows up before labwc has its outputs; wait until it lists one.
+for _ in $(seq 50); do wayland-info 2>/dev/null | grep -q "'wl_output'" && break; sleep .1; done
+sleep .3
+export HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_CRASHREPORTER=1
+
+cat >"$scratch/hyprland.lua" <<'EOF'
+hl.monitor({ output = "", mode = "1280x720@60", position = "0x0", scale = 1 })
+hl.config({
+  general = { gaps_in = 5, gaps_out = 10, border_size = 2 },
+  animations = { enabled = false },
+  misc = { disable_hyprland_logo = true, disable_splash_rendering = true },
+  -- logs on, so debug:log_damage can show what an Ambient commit damages
+  debug = { disable_logs = false },
+})
+EOF
+Hyprland --config "$scratch/hyprland.lua" >"$scratch/hyprland.log" 2>&1 &
+hyprland=$!
+pids+=($hyprland)
+for _ in $(seq 100); do
+  HYPRLAND_INSTANCE_SIGNATURE=$(hyprctl instances -j 2>/dev/null | jq -r '.[0].instance // empty' 2>/dev/null)
+  [[ -n $HYPRLAND_INSTANCE_SIGNATURE ]] && break
+  sleep .1
+done
+[[ -n $HYPRLAND_INSTANCE_SIGNATURE ]] || { echo "Hyprland did not start"; tail "$scratch/hyprland.log"; exit 1; }
+export HYPRLAND_INSTANCE_SIGNATURE
+export WAYLAND_DISPLAY=$(hyprctl instances -j | jq -r '.[0].wl_socket')
+sleep .5
+
+events=$scratch/events
+python3 -u -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = open(sys.argv[2], "a", buffering=1)
+for line in s.makefile():
+    if line.startswith("ambient>>") or line.startswith("ambient_rects>>"):
+        f.write(line)
+' "$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" "$events" &
+pids+=($!)
+: >"$events"
+sleep .2
+
+monitor=$(hyprctl monitors -j | jq -r '.[0].name')
+state() { hyprctl ambient | awk -v m="$monitor" '$1 == m { print $2 }'; }
+share() { hyprctl ambient | awk -v m="$monitor" '$1 == m { print $3 }'; }
+dispatch() { hyprctl dispatch "$1" >/dev/null; }
+eval_lua() { hyprctl eval "$1" >/dev/null; }
+
+# Waits up to two seconds for the last event about the monitor to be $1.
+event_is() {
+  local i last
+  for i in $(seq 20); do
+    last=$(grep "^ambient>>$monitor," "$events" | tail -n 1)
+    [[ $last == "ambient>>$monitor,$1" ]] && return 0
+    sleep .1
+  done
+  echo "     last event: ${last:-none}, state: $(state) $(share)%"
+  return 1
+}
+events_count() { grep -c "^ambient>>" "$events"; }
+rects_count() { grep -c "^ambient_rects>>$monitor\$" "$events"; }
+# Waits up to two seconds for more ambient_rects events than $1.
+rects_after() {
+  local i
+  for i in $(seq 20); do (($(rects_count) > $1)) && return 0; sleep .1; done
+  return 1
+}
+# The output's JSON entry satisfies the jq expression $1.
+json_is() { hyprctl ambient -j | jq -e --arg m "$monitor" ".[] | select(.name == \$m) | $1" >/dev/null; }
+area() { hyprctl ambient -j | jq --arg m "$monitor" ".[] | select(.name == \$m) | .$1 | map(.[2] * .[3]) | add // 0"; }
+windows() { hyprctl clients -j | jq length; }
+wait_windows() {
+  local i
+  for i in $(seq 50); do [[ $(windows) == "$1" ]] && return 0; sleep .1; done
+  return 1
+}
+
+echo "Hyprland $(hyprctl version -j | jq -r .version), output $monitor"
+
+# Loading.
+check "the plugin loads" bash -c "hyprctl plugin load '$plugin' | grep -q ok"
+check "an empty desktop is visible" [ "$(state)" = visible ]
+check "all of it" [ "$(share)" = 100.00 ]
+check "json lists the output with no Ambient background" \
+  bash -c "hyprctl ambient -j | jq -e '.[0] | .name == \"$monitor\" and .state == \"visible\" and .ambient == false' >/dev/null"
+check "no events without an Ambient background" [ "$(events_count)" = 0 ]
+
+# A window with no Ambient background gets no events either.
+foot --app-id=plain -e sleep 600 >/dev/null 2>&1 &
+pids+=($!)
+wait_windows 1
+sleep .3
+check "a window alone is covered in the query" [ "$(state)" = covered ]
+check "but sends no event" [ "$(events_count)" = 0 ]
+dispatch 'hl.dsp.window.close({ window = "class:plain" })'
+wait_windows 0
+
+# Ambient's screensaver sits on the overlay layer and is not watched.
+start_layer 5 omarchy-ambient-test overlay
+sleep .3
+check "a screensaver layer sends no event" [ "$(events_count)" = 0 ]
+stop_layer 5
+
+# An Ambient background: the bottom layer, named after its source.
+check "the background maps on the bottom layer" start_layer 6 omarchy-ambient-test bottom
+check "its output announces itself visible" event_is visible
+check "json marks the output as having one" bash -c "hyprctl ambient -j | jq -e '.[0].ambient' >/dev/null"
+check "the background does not cover itself" [ "$(state)" = visible ]
+check "json gives the output box" json_is '.output_box == [0, 0, 1280, 720]'
+check "and all of it as showing" json_is '.visible_rects == [[0, 0, 1280, 720]]'
+check "with no opaque window over it" json_is '.opaque_visible_rects == [[0, 0, 1280, 720]]'
+check "the pointer is over no window" json_is '.cursor_over_window == false'
+check "the background announces its rectangles" rects_after 0
+
+# A layer over the whole output is a launcher or a picker; it hides nothing.
+start_layer 7 launcher top
+sleep .3
+check "a full-output top layer leaves it visible" [ "$(state)" = visible ]
+stop_layer 7
+
+# One tiled window: only the gaps show.
+foot --app-id=work -e sleep 600 >/dev/null 2>&1 &
+pids+=($!)
+wait_windows 1
+check "a tiled window covers it" event_is covered
+check "leaving only the gaps" awk -v s="$(share)" 'BEGIN { exit !(s > 0 && s < 5) }'
+check "the shown rectangles add up to the share" awk -v a="$(area visible_rects)" -v s="$(share)" 'BEGIN { exit !(a > 0 && (a * 100 / 921600 - s) ^ 2 < 0.01) }'
+# An opaque window hides its middle; its edges, corners and border do not count.
+check "an opaque window hides all but its edges" \
+  awk -v o="$(area opaque_visible_rects)" -v v="$(area visible_rects)" 'BEGIN { exit !(o > v && o < 921600 / 4) }'
+check "the rectangles stay on the output" \
+  json_is 'all(.visible_rects[], .opaque_visible_rects[]; .[0] >= 0 and .[1] >= 0 and .[0] + .[2] <= 1280 and .[1] + .[3] <= 720)'
+eval_lua 'hl.config({ plugin = { ambient = { see_through = true } } })'
+check "the opaque rectangles ignore see_through" \
+  awk -v o="$(area opaque_visible_rects)" 'BEGIN { exit !(o > 0 && o < 921600 / 4) }'
+eval_lua 'hl.config({ plugin = { ambient = { see_through = false } } })'
+dispatch 'hl.dsp.cursor.move({ x = 640, y = 360 })'
+sleep .2
+check "the pointer over the window shows" json_is '.cursor_over_window == true'
+rects=$(rects_count)
+dispatch 'hl.dsp.cursor.move({ x = 3, y = 3 })'
+check "the pointer leaving it for the gap sends the rectangles" rects_after "$rects"
+check "and is over no window" json_is '.cursor_over_window == false'
+dispatch 'hl.dsp.cursor.move({ x = 640, y = 360 })'
+
+# The threshold is the user's.
+eval_lua 'hl.config({ plugin = { ambient = { min_visible = 1 } } })'
+check "a lower min_visible shows the gaps" event_is visible
+eval_lua 'hl.config({ plugin = { ambient = { min_visible = 5 } } })'
+check "and back" event_is covered
+
+# A floating window covers part of it.
+dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:work" })'
+dispatch 'hl.dsp.window.resize({ window = "class:work", x = 400, y = 300 })'
+check "a small floating window leaves it visible" event_is visible
+dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:work" })'
+check "tiled again, covered" event_is covered
+
+# Fullscreen hides all of it.
+dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen", window = "class:work" })'
+sleep .3
+check "fullscreen leaves nothing" [ "$(share)" = 0.00 ]
+dispatch 'hl.dsp.window.fullscreen({ mode = "fullscreen", window = "class:work" })'
+sleep .3
+
+# Another workspace.
+rects=$(rects_count)
+dispatch 'hl.dsp.focus({ workspace = "2" })'
+check "an empty workspace shows it" event_is visible
+check "uncovering it sends its rectangles" rects_after "$rects"
+check "with the pointer over no window" json_is '.cursor_over_window == false and .opaque_visible_rects == [[0, 0, 1280, 720]]'
+rects=$(rects_count)
+dispatch 'hl.dsp.focus({ workspace = "1" })'
+check "back to the window" event_is covered
+check "covering it sends them after a pause" rects_after "$rects"
+
+# Closing the window.
+dispatch 'hl.dsp.window.close({ window = "class:work" })'
+wait_windows 0
+check "closing the window shows it" event_is visible
+
+# The output turning off draws no frame; the once a second check sees it.
+dispatch "hl.dsp.dpms({ action = \"disable\", monitor = \"$monitor\" })"
+check "an output that turns off is off" event_is off
+dispatch "hl.dsp.dpms({ action = \"enable\", monitor = \"$monitor\" })"
+check "and back on, visible" event_is visible
+
+# The lock screen. The helper holds the lock until its stdin closes.
+mkfifo "$scratch/lock.in"
+"$scratch/lock" <"$scratch/lock.in" >"$scratch/lock.out" 2>&1 &
+lock=$!
+exec 7>"$scratch/lock.in"
+for _ in $(seq 30); do grep -q locked "$scratch/lock.out" && break; sleep .1; done
+check "the lock helper locked" grep -q "^locked" "$scratch/lock.out"
+check "a locked session is locked" event_is locked
+check "locked, nothing shows" json_is '.visible_rects == [] and .opaque_visible_rects == []'
+exec 7>&-
+for _ in $(seq 30); do kill -0 "$lock" 2>/dev/null || break; sleep .1; done
+check "the lock helper unlocked and left" bash -c "! kill -0 $lock 2>/dev/null"
+check "unlocked, visible again" event_is visible
+
+# The background ending leaves nothing to watch.
+before=$(events_count)
+stop_layer 6
+check "json drops the background" bash -c "hyprctl ambient -j | jq -e '.[0].ambient == false' >/dev/null"
+foot --app-id=late -e sleep 600 >/dev/null 2>&1 &
+pids+=($!)
+wait_windows 1
+sleep .5
+check "and no events follow" [ "$(events_count)" = "$before" ]
+dispatch 'hl.dsp.window.close({ window = "class:late" })'
+wait_windows 0
+
+# An EGL background, the way Ambient's scenes draw: dmabuf buffers, a commit
+# every frame. With debug:log_damage Hyprland logs each damage it adds.
+if command -v weston-simple-egl >/dev/null; then
+  log=$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.log
+  # How often the log says $1 over the next second.
+  damage_since() {
+    local mark
+    mark=$(wc -l <"$log")
+    sleep 1
+    tail -n +"$((mark + 1))" "$log" | grep -c -- "$1"
+  }
+  # Hyprland's damage for the whole surface, and the surface's own damage.
+  whole='Damage: Box: xy: 0, 0 wh: 1280, 720'
+  own='Damage: Surface'
+  eval_lua 'hl.config({ debug = { log_damage = true } })'
+  OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-egl LD_PRELOAD=$scratch/build/omarchy-ambient-layer.so \
+    weston-simple-egl >"$scratch/egl.log" 2>&1 &
+  background=$!
+  pids+=($background)
+  for _ in $(seq 50); do hyprctl layers -j | grep -q '"omarchy-ambient-egl"' && break; sleep .1; done
+  sleep 1
+  n=$(damage_since "$own")
+  check "the EGL background commits every frame ($n a second)" [ "$n" -gt 20 ] || { sed "s/^/     /" "$scratch/egl.log"; hyprctl layers | sed "s/^/     /"; }
+  n=$(damage_since "$whole")
+  check "its commits skip Hyprland's whole-surface damage ($n)" [ "$n" = 0 ]
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = false } } })'
+  n=$(damage_since "$whole")
+  check "clip_damage = false gives it back ($n)" [ "$n" -gt 20 ]
+
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = true } } })'
+
+  # A floating opaque window over the left of the output and past its edges:
+  # the commits damage only the strip it leaves on the right.
+  foot --app-id=over -e sleep 600 >/dev/null 2>&1 &
+  pids+=($!)
+  wait_windows 1
+  dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:over" })'
+  dispatch 'hl.dsp.window.resize({ window = "class:over", x = 1000, y = 920 })'
+  dispatch 'hl.dsp.window.move({ window = "class:over", x = -100, y = -100 })'
+  sleep .5
+  check "the window hides all but a strip on the right" json_is '.opaque_visible_rects | length == 1 and .[0][0] > 640 and .[0][1] == 0 and .[0][3] == 720'
+  read -r strip < <(hyprctl ambient -j | jq -r --arg m "$monitor" '.[] | select(.name == $m) | .opaque_visible_rects[0][0]')
+  # Surface damage over the next second, split at the strip: left right
+  surface_sides() {
+    local mark
+    mark=$(wc -l <"$log")
+    sleep 1
+    tail -n +"$((mark + 1))" "$log" | awk -v strip="$strip" '/Damage: Surface \(extents\)/ {
+      sub(/.*xy: /, ""); split($0, v, /[ ,]+/); if (v[1] + 0 < strip) left++; else right++ }
+      END { print left + 0, right + 0 }'
+  }
+  read -r left right < <(surface_sides)
+  check "its commits damage only the strip ($right a second, $left elsewhere)" [ "$left" = 0 -a "$right" -gt 20 ]
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = false } } })'
+  read -r left right < <(surface_sides)
+  check "clip_damage = false damages under the window again ($left a second)" [ "$left" -gt 20 ]
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = true } } })'
+  check "Hyprland survives clipped commits under a window" kill -0 "$hyprland"
+  dispatch 'hl.dsp.window.close({ window = "class:over" })'
+  wait_windows 0
+  # blur_fps. A translucent tiled window that Hyprland blurs (simple-egl
+  # draws with alpha) makes Hyprland redraw the whole output each time the
+  # background marks the blur behind it stale. foot does not do here: it
+  # declares an empty blur region, so Hyprland never blurs it.
+  weston-simple-egl >/dev/null 2>&1 &
+  glass=$!
+  pids+=($glass)
+  wait_windows 1
+  sleep .5
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 0 } } })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "blur_fps = 0: Hyprland redraws the output on every commit ($n a second)" [ "$n" -gt 15 ]
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 2 } } })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "blur_fps = 2: about twice a second ($n)" [ "$n" -ge 1 -a "$n" -le 5 ]
+  # The scene stopping on a frame the blur never saw: one more recompute.
+  # Logged in order, though not at once: count what follows the last commit.
+  kill -STOP "$background"
+  sleep 1.5
+  n=$(awk '/Damage: Box: xy: 0, 0 wh: 0, 0/ { n = 0; next } /Damage: Monitor/ { n++ } END { print n + 0 }' "$log")
+  check "a stopped scene gets the blur it was owed ($n)" [ "$n" -ge 1 ]
+  kill -CONT "$background"
+  kill "$glass"
+  wait_windows 0
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 30 } } })'
+  check "Hyprland survives the blur throttle" kill -0 "$hyprland"
+  eval_lua 'hl.config({ debug = { log_damage = false } })'
+  kill "$background"
+  sleep .3
+else
+  echo "skip the EGL background: no weston-simple-egl in the image"
+fi
+
+# Unloading and loading again.
+for round in 1 2 3; do
+  hyprctl plugin unload "$plugin" >/dev/null
+  hyprctl ambient 2>&1 | grep -qv 'covered\|visible' || { bad "unload $round removes the command"; continue; }
+  hyprctl plugin load "$plugin" | grep -q ok || { bad "load $round"; continue; }
+  [[ $(state) =~ ^(visible|covered)$ ]] || bad "reload $round answers"
+done
+ok "unloads and loads three times"
+check "Hyprland is still running" kill -0 "$hyprland"
+
+# Ambient itself: its supervisor loads the plugin and stops a background
+# nobody can see. The plugin is installed the way the package installs it.
+hyprctl plugin unload "$plugin" >/dev/null
+mkdir -p "$scratch/lib" "$scratch/sources/probe"
+cp "$plugin" "$scratch/lib/ambient.so"
+hyprctl version -j | jq -r .commit >"$scratch/lib/hyprland-commit"
+printf 'name=Probe\noutputs=each\nplacements=background\n' >"$scratch/sources/probe/source.conf"
+printf '#!/bin/bash\nBACKGROUND_FOREVER=1 exec %q "$OMARCHY_AMBIENT_NAMESPACE" bottom\n' "$scratch/background" >"$scratch/sources/probe/run"
+chmod +x "$scratch/sources/probe/run"
+OMARCHY_AMBIENT_PATH=$scratch/sources OMARCHY_AMBIENT_HYPRLAND_PLUGIN=$scratch/lib/ambient.so \
+  setsid "$ambient/bin/omarchy-ambient" run probe >"$scratch/supervisor.log" 2>&1 &
+supervisor=$!
+pids+=($supervisor)
+said() {
+  local i
+  for i in $(seq 30); do grep -q "$1" "$scratch/supervisor.log" && return 0; sleep .1; done
+  echo "     supervisor said:"; sed 's/^/       /' "$scratch/supervisor.log"
+  return 1
+}
+check "Ambient starts its background" said "started probe on $monitor"
+check "and loads the plugin" bash -c "hyprctl ambient | grep -q '^$monitor '"
+foot --app-id=cover -e sleep 600 >/dev/null 2>&1 &
+pids+=($!)
+wait_windows 1
+check "a tiled window pauses the background" said "paused on $monitor"
+check "the program is stopped" bash -c "ps -o stat= -C background | grep -q '^T'"
+dispatch 'hl.dsp.window.close({ window = "class:cover" })'
+wait_windows 0
+check "closing it resumes the background" said "resumed on $monitor"
+kill -- -"$supervisor" 2>/dev/null
+
+echo
+if ((failures)); then
+  echo "$failures failed"
+  tail -n 20 "$scratch/hyprland.log"
+  exit 1
+fi
+echo "all passed"

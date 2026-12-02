@@ -1,0 +1,23 @@
+#!/bin/bash
+# Builds ambient.so against the Hyprland in the container image and checks it
+# there (tools/verify.sh). Nothing reaches the running session: the test
+# compositor is nested in a headless one inside the container.
+#
+#   tools/verify [image]    image: Arch with hyprland, labwc, foot, cmake
+#                           (default localhost/oha057)
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+ambient=${OMARCHY_AMBIENT_CHECKOUT:-$here/../omarchy-ambient}
+image=${1:-localhost/oha057}
+devices=(--device /dev/dri)
+for node in /dev/nvidia*; do [[ -c $node ]] && devices+=(--device "$node"); done
+
+exec podman run --rm --userns=keep-id --group-add keep-groups "${devices[@]}" \
+  -v "$here:/src:ro,Z" -v "$(realpath "$ambient"):/ambient:ro,Z" \
+  -e RENDER_NODE="${RENDER_NODE:-/dev/dri/renderD128}" "$image" bash -c '
+    set -o pipefail
+    cmake -S /src -B /tmp/build -DCMAKE_BUILD_TYPE=Release >/dev/null &&
+      cmake --build /tmp/build >/tmp/build.log 2>&1 || { cat /tmp/build.log; exit 1; }
+    ! grep -E "warning|error" /tmp/build.log || exit 1
+    echo "built against Hyprland $(cat /tmp/build/hyprland-commit)"
+    bash /src/tools/verify.sh /tmp/build/ambient.so /ambient'

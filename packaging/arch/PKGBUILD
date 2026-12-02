@@ -1,0 +1,29 @@
+# Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
+
+pkgname=omarchy-hyprland-ambient
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Tells Omarchy Ambient where its live background can be seen"
+arch=('x86_64' 'aarch64')
+url='https://github.com/avillagran/omarchy-hyprland-ambient'
+license=('MIT')
+# A Hyprland plugin only loads into the exact Hyprland build it was compiled
+# against, so this pin moves with every Hyprland release and the package is
+# rebuilt with it.
+depends=('glibc' 'libgcc' 'libstdc++' 'hyprutils' 'hyprland=0.57.2')
+makedepends=('cmake' 'pkgconf')
+options=('!lto' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S "$srcdir/$pkgname-$pkgver" -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
