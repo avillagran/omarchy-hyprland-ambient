@@ -4,7 +4,7 @@ A Hyprland plugin that tells [Omarchy Ambient](https://github.com/avillagran/oma
 
 From outside the compositor, Ambient can only see fullscreen windows, the lock screen and outputs that are off. On a tiling desktop, though, windows usually cover the background edge to edge, and a scene nobody sees keeps the CPU and GPU busy, along with the blur that redraws behind translucent windows. The plugin answers from inside Hyprland: what is left of the output once the windows and the bars above the background are taken away. When less than `min_visible` percent shows, Ambient stops the scene with SIGSTOP. Its last frame stays on screen, so the thin strip in the gaps looks the same.
 
-It also saves Hyprland work while the scene runs. Each frame of a live background makes Hyprland damage the whole output and recompute the blur behind translucent windows and bars. The plugin limits that damage to what no opaque window hides, and lets the blur be recomputed at most 30 times a second, and only when something translucent actually shows it.
+It also saves Hyprland work while the scene runs. Each frame of a live background makes Hyprland damage the whole output and recompute the blur behind translucent windows and bars. The plugin limits that damage to what no opaque window hides. It lets the blur be recomputed at most `blur_fps` times a second, and only when the part of the frame that changed lands near a window that actually reads that blur.
 
 The plugin is optional. Without it, Ambient works as before.
 
@@ -78,7 +78,9 @@ When a bottom-layer surface commits a frame, Hyprland's `CLayerSurface::onCommit
 A 120 Hz scene therefore redraws and blurs the whole output 120 times a second. For Ambient's own backgrounds the plugin changes that:
 
 - `clip_damage` limits the damage of each frame to `opaque_visible_rects`, intersected with the damage the scene itself declared. The skipped areas are under opaque windows, and Hyprland still redraws them from the latest frame as soon as anything uncovers them.
-- `blur_fps` lets a frame mark the blur stale at most that many times a second. When nothing on the output is blurred, a frame does not mark it at all. If the scene pauses on a frame the blur has not seen yet, the plugin catches the blur up with one more redraw. When something else marked the blur stale already, the plugin leaves it marked.
+- `blur_fps` lets a frame mark the blur stale at most that many times a second. If the scene pauses on a frame the blur has not seen yet, the plugin catches the blur up with one more redraw. When something else marked the blur stale already, the plugin leaves it marked.
+- A frame marks the blur stale only when what it changed lands where the precomputed blur is read. The test is spatial. The plugin takes the boxes of the surfaces that read Hyprland's precomputed blur, grows them by twice the blur's reach, and checks whether they meet the frame's clipped damage. Readers are tiled windows with `new_optimizations`, and windows or layers with `xray`. A frame that changes the background only far from them, or only under opaque windows, leaves the blur as it is. Surfaces that blur live (floating windows, and bars without `xray`) get their blur redrawn by Hyprland wherever the damage lands, so they never need the precomputed one.
+- What changed without the blur seeing it is remembered. When a window that reads the blur moves, grows or appears over such a part, the blur is recomputed: at once if nothing read it before, otherwise within `blur_fps`.
 
 Hyprland handles the commit itself unchanged: buffers, frame callbacks, resizes, layer changes and keyboard focus. The plugin places one listener on the layer's commit signal right before `onCommit` and one right after. It never patches Hyprland's code, because Hyprland's function hooks work only on x86_64. This way works the same on x86_64 and aarch64 (Asahi). Before `onCommit`, the plugin takes the damage the scene declared, clips it, and sets it back. It also zeroes the size of the layer's box for that one call, so the whole-surface damage comes out empty; `onCommit` sets the size again from the surface right after. After `onCommit`, the plugin restores the blur state if the throttle says so.
 
@@ -93,7 +95,7 @@ A frame that brings a new buffer but declares no damage gets `opaque_visible_rec
 
 ## Cost
 
-The plugin does a handful of rectangle subtractions before each frame on an output with an Ambient background, and on each frame the background commits. While the pointer moves, it only checks whether the pointer entered or left a window. It also rechecks once a second while a background exists, to notice an output turning off, since an output that is off draws no frames. Outputs without an Ambient background cost nothing.
+Before each frame on an output with an Ambient background, and on each frame the background commits, the plugin walks the windows and bars and collects their boxes. The rectangle work only runs when those boxes changed since the last look. A commit and the frame that follows it share one result, and so does a desktop where nothing moves. While the pointer moves, it only checks whether the pointer entered or left a window. It also rechecks once a second while a background exists, to notice an output turning off, since an output that is off draws no frames. Outputs without an Ambient background cost nothing.
 
 ## Settings
 
@@ -109,7 +111,7 @@ hl.config({ plugin = { ambient = {
 
 `see_through` keeps translucent windows from counting toward `state`, `visible`, `visible_rects` or `opaque_visible_rects`. With `see_through = false`, `occlude_opacity = 95` lets visually solid apps (such as Chromium without a Wayland opaque region, or Omarchy's default 96–98.5 % terminals) hide the background behind them while keeping glassy windows live; set `100` for strictly opaque Wayland surfaces only.
 
-Set `clip_damage = false` and `blur_fps = 0` for Hyprland's own behavior. With `blur_fps = 15`, blurred windows and bars over a 120 Hz scene show its blur at 15 frames a second, while the scene itself keeps every frame.
+Set `clip_damage = false` and `blur_fps = 0` for Hyprland's own behavior. With `blur_fps = 15`, tiled translucent windows over a 120 Hz scene show its blur at 15 frames a second, while the scene itself keeps every frame. A window whose blur nothing changed under is not recomputed at all.
 
 With Omarchy's defaults, a single tiled window on a 1080p output leaves about 3% of the background showing in the gaps, and each extra column adds about 0.5%. The default of 5% therefore pauses a tiled desktop and keeps a floating one running. Set `min_visible = 0` to keep the scene running whenever any part of it shows.
 
@@ -145,16 +147,15 @@ tools/verify
 
 This builds the plugin in a podman image that has Hyprland, labwc, foot and weston, then checks it in a Hyprland nested in a headless labwc inside the container. Nothing reaches your session or your screen. On an NVIDIA machine, the image also needs the `nvidia-utils` that matches the host's driver.
 
-The checks run 65 cases:
+The checks run 76 cases:
 
 - loading, plus unloading and loading again three times;
 - tiled, floating and fullscreen windows, and workspace switches;
 - `min_visible`;
 - full-output layers;
 - the JSON rectangles, `cursor_over_window` and `ambient_rects` events;
-- an output turning off;
-- a real session lock;
-- `clip_damage` and `blur_fps` on an EGL background (`weston-simple-egl` through Ambient's layer shim), counted through `debug:log_damage`;
+- an output turning off, and a real session lock, each reported with no other state on the way;
+- `clip_damage` and `blur_fps` on an EGL background (`weston-simple-egl` through Ambient's layer shim), counted through `debug:log_damage`. These include the spatial blur test: no blur redraw for a change far from the blurred window or hidden under opaque windows, a redraw when the blurred window grows over a part that changed unseen, and normal redraws once the background under it changes;
 - Ambient's own supervisor loading the plugin and stopping a background under a tiled window.
 
 Without `weston-simple-egl` in the image, the EGL cases are skipped and the script says so.

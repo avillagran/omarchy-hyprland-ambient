@@ -30,13 +30,15 @@
 // scene redraws the whole output and blurs it 120 times a second. For
 // Ambient's own backgrounds the plugin brackets that commit: the damage is
 // clipped to what no opaque window hides (clip_damage) and the blur is
-// recomputed at most blur_fps times a second, and only when something
-// translucent can show it. Hyprland's commit handling itself runs untouched.
+// recomputed at most blur_fps times a second, and only when what the frame
+// changed lands where a surface reads the precomputed blur. Hyprland's commit
+// handling itself runs untouched.
 //
-// The work is a few rectangle subtractions, done before a frame is drawn on
-// an output that has an Ambient background, on each commit of that
-// background, and once a second for what draws no frame (an output turning
-// off). Outputs without one cost nothing.
+// The work is a walk over the windows, done before a frame is drawn on an
+// output that has an Ambient background, on each commit of that background,
+// and once a second for what draws no frame (an output turning off). The
+// rectangle work behind it runs only when a window, bar or setting moved.
+// Outputs without one cost nothing.
 
 #define WLR_USE_UNSTABLE
 
@@ -64,8 +66,11 @@
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/workspace/HLWorkspace.hpp>
+#include <hyprland/src/config/ConfigValue.hpp>
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/config/values/types/IntValue.hpp>
+#include <hyprland/src/desktop/rule/layerRule/LayerRuleApplicator.hpp>
+#include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -102,7 +107,27 @@ struct SOmarchyAmbientView {
   CBox output;          // the output's logical box
   CRegion bare;         // where the background shows
   CRegion unoccluded;   // where no opaque window hides it
+  CRegion blur;         // where a surface reads Hyprland's precomputed blur
   bool cursorOverWindow = false;
+  uint64_t version = 0; // changes whenever the regions do
+};
+
+// The boxes a view is made of. The same scene always gives the same regions,
+// so a look redoes the rectangle work only when the scene changed: a commit
+// and the frame right after it share it, and so does a still desktop.
+struct SOmarchyAmbientScene {
+  eOmarchyAmbientState mode = eOmarchyAmbientState::COVERED; // LOCKED, OFF, or COVERED for live
+  CBox output;
+  std::vector<CBox> cuts;      // windows and bars over the background
+  std::vector<CBox> occluders; // opaque windows
+  std::vector<CBox> blurs;     // surfaces that read the precomputed blur
+};
+
+struct SOmarchyAmbientLookCache {
+  SOmarchyAmbientScene scene; // what view was made from
+  SOmarchyAmbientScene next;  // scratch for the next look
+  SOmarchyAmbientView view;
+  bool valid = false;
 };
 
 // The last ambient_rects state sent for an output, and a pending one that
@@ -115,12 +140,15 @@ struct SOmarchyAmbientRectsReport {
 };
 
 // When the background last let the blur behind translucent surfaces be
-// recomputed on an output, and whether a recompute was held back.
+// recomputed on an output, and what it changed since that the blur has not
+// seen. Regions are global logical.
 struct SOmarchyAmbientBlurState {
   OmarchyAmbientClock::time_point last;
-  OmarchyAmbientClock::time_point lastCommit;
-  bool owed = false;     // held back by blur_fps; recompute once commits stop
-  bool unseen = false;   // held back because nothing translucent showed it
+  OmarchyAmbientClock::time_point lastCommit; // last commit that reached the blur
+  bool owed = false; // held back by blur_fps; recompute once commits stop
+  CRegion stale;     // changed where nothing read the blur, or under blur_fps
+  CRegion reach;     // where a change showed in the blur, at the last look
+  uint64_t reachVersion = 0;
 };
 
 // The two listeners around Hyprland's handling of one Ambient layer commit.
@@ -138,9 +166,15 @@ struct SOmarchyAmbientCommit {
   PHLMONITORREF monitor;
   bool blurWasDirty = false;
   bool clipped = false;
+  bool synchronous = false; // an SHM buffer, its damage left alone
   CBox geometry;
   CRegion clip;              // global logical
   bool surfaceDamage = true; // the commit carried damage of its own
+  CRegion damage;            // dmabuf: the damage it declared, global logical
+  CRegion kept;              // dmabuf: what of it the clip kept, global logical
+  bool reachKnown = false;   // reach was taken from the look before the commit
+  CRegion reach;
+  uint64_t reachVersion = 0;
 };
 
 struct SOmarchyAmbientGlobal {
@@ -150,6 +184,9 @@ struct SOmarchyAmbientGlobal {
   SP<Config::Values::CBoolValue> clipDamage;
   SP<Config::Values::CIntValue> blurFps;
   SP<Config::Values::CIntValue> occludeOpacity;
+  // Hyprland's own: which surfaces read the precomputed blur.
+  CConfigValue<Config::INTEGER> blurXray{"decoration:blur:xray"};
+  CConfigValue<Config::INTEGER> blurNewOptimizations{"decoration:blur:new_optimizations"};
   SP<IPC::Socket1::SCommand> command;
   SP<CEventLoopTimer> timer;      // once a second while a background exists
   SP<CEventLoopTimer> rectsTimer; // ambient_rects debounce
@@ -158,6 +195,8 @@ struct SOmarchyAmbientGlobal {
   std::unordered_map<std::string, eOmarchyAmbientState> reported;
   std::unordered_map<std::string, SOmarchyAmbientRectsReport> rectsReported;
   std::unordered_map<std::string, SOmarchyAmbientBlurState> blur;
+  std::unordered_map<std::string, SOmarchyAmbientLookCache> looks;
+  uint64_t lookVersion = 0;
   std::vector<SOmarchyAmbientLayerHook> layerHooks;
   SOmarchyAmbientCommit commit;
   std::vector<CHyprSignalListener> listeners;
@@ -308,24 +347,79 @@ static Vector2D omarchyAmbientPointer() {
   return g_pInputManager ? g_pInputManager->getMouseCoordsInternal() : Vector2D{-1e9, -1e9};
 }
 
-static SOmarchyAmbientView omarchyAmbientLook(const PHLMONITOR &monitor, std::optional<Vector2D> pointer = std::nullopt) {
-  SOmarchyAmbientView view;
-  view.output = monitor->logicalBox();
+// Does the window read Hyprland's precomputed blur (new_optimizations, xray)?
+// The same test as IHyprRenderer::shouldUseNewBlurOptimizations. Anything
+// else that blurs does it live, each frame, from what is under it, and
+// Hyprland already redraws that blur wherever the background's damage lands.
+// When unsure, it counts as reading it.
+static bool omarchyAmbientReadsBlur(const PHLWINDOW &window) {
+  auto &g = *g_pOmarchyAmbient;
+  auto &xray = window->m_ruleApplicator->xray();
+  if (xray.hasValue() && !xray.valueOrDefault())
+    return false;
+  if (xray.valueOrDefault() || !g.blurXray.good() || *g.blurXray || !g.blurNewOptimizations.good())
+    return true;
+  return *g.blurNewOptimizations && !window->isFloating() && !window->onSpecialWorkspace();
+}
 
-  if (g_pSessionLockManager && g_pSessionLockManager->isSessionLocked()) {
-    view.state = eOmarchyAmbientState::LOCKED;
-    return view;
+// A layer reads it only with an xray layer rule.
+static bool omarchyAmbientReadsBlur(const PHLLS &layer) { return layer->m_ruleApplicator->xray().valueOrDefault(); }
+
+// Where a window reads the precomputed blur: its box where it is now and where
+// it is headed, border included, or anywhere on the output while something
+// draws it away from its box.
+static void omarchyAmbientAddBlur(const PHLWINDOW &window, SOmarchyAmbientScene &scene) {
+  using namespace Desktop::View;
+  auto &presentation = window->presentation();
+  const auto &workspace = window->m_workspace;
+  if (window->effects().hasActiveTransformers() || presentation.movingFromMonitor() || presentation.floatingOffset() != Vector2D{} ||
+      workspace->m_renderOffset->isBeingAnimated() || workspace->m_renderOffset->value() != Vector2D{}) {
+    scene.blurs.push_back(scene.output);
+    return;
   }
-  const double outputArea = view.output.w * view.output.h;
-  if (!monitor->m_enabled || !monitor->m_dpmsStatus || outputArea <= 0) {
-    view.state = eOmarchyAmbientState::OFF;
-    return view;
+  const double border = presentation.borderSize();
+  for (const auto which : {IGeometric::GEOMETRIC_CURRENT, IGeometric::GEOMETRIC_GOAL}) {
+    auto box = window->geometricBox(which);
+    box.expand(border);
+    scene.blurs.push_back(box);
   }
+}
 
-  view.bare = CRegion{view.output};
-  view.unoccluded = CRegion{view.output};
-  const bool seeThrough = g_pOmarchyAmbient->seeThrough->value();
+static bool omarchyAmbientSameBox(const CBox &a, const CBox &b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
 
+static bool omarchyAmbientSameBoxes(const std::vector<CBox> &a, const std::vector<CBox> &b) { return std::ranges::equal(a, b, omarchyAmbientSameBox); }
+
+static bool omarchyAmbientSameScene(const SOmarchyAmbientScene &a, const SOmarchyAmbientScene &b) {
+  return a.mode == b.mode && omarchyAmbientSameBox(a.output, b.output) && omarchyAmbientSameBoxes(a.cuts, b.cuts) &&
+         omarchyAmbientSameBoxes(a.occluders, b.occluders) && omarchyAmbientSameBoxes(a.blurs, b.blurs);
+}
+
+// What the plugin sees of the output now. The boxes are gathered fresh on
+// every look; the regions are rebuilt from them only when they differ from
+// the last look's. The view lives until the output goes away and changes with
+// the next look at the same output.
+static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, std::optional<Vector2D> pointer = std::nullopt) {
+  auto &g = *g_pOmarchyAmbient;
+  auto &cache = g.looks[monitor->m_name];
+  auto &scene = cache.next;
+  scene.output = monitor->logicalBox();
+  scene.cuts.clear();
+  scene.occluders.clear();
+  scene.blurs.clear();
+  const double outputArea = scene.output.w * scene.output.h;
+  if (g_pSessionLockManager && g_pSessionLockManager->isSessionLocked())
+    scene.mode = eOmarchyAmbientState::LOCKED;
+  else if (!monitor->m_enabled || !monitor->m_dpmsStatus || outputArea <= 0)
+    scene.mode = eOmarchyAmbientState::OFF;
+  else
+    scene.mode = eOmarchyAmbientState::COVERED;
+  // scene may become the scratch below; what this look needs of it is kept.
+  const auto mode = scene.mode;
+  const bool live = mode == eOmarchyAmbientState::COVERED;
+
+  const bool seeThrough = g.seeThrough->value();
+  const auto at = pointer.value_or(omarchyAmbientPointer());
+  bool cursorOverWindow = false;
   for (const auto &window : Desktop::windowState()->windows()) {
     const auto home = omarchyAmbientShowingOn(window);
     if (!home)
@@ -334,60 +428,98 @@ static SOmarchyAmbientView omarchyAmbientLook(const PHLMONITOR &monitor, std::op
     // Windows on a workspace that is showing, where they are headed rather
     // than where an animation has them now, so a window sliding in counts at
     // once.
-    if (!view.bare.empty() && !(seeThrough && !window->presentation().opaque())) {
+    // Only boxes on the output go into the scene, so a window moving on
+    // another output leaves this one's regions as they are.
+    if (!(seeThrough && !window->presentation().opaque())) {
       auto box = window->geometricBox(Desktop::View::IGeometric::GEOMETRIC_GOAL);
       box.expand(window->presentation().borderSize());
-      view.bare.subtract(CRegion{box});
+      if (box.overlaps(scene.output))
+        scene.cuts.push_back(box);
     }
 
     if (home != monitor)
       continue;
 
+    if (!cursorOverWindow) {
+      auto box = window->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+      box.expand(window->presentation().borderSize());
+      cursorOverWindow = box.containsPoint(at);
+    }
+    // Windows counted as solid occluders hide the blur too.
     if (const auto occluder = omarchyAmbientOccluder(window))
-      view.unoccluded.subtract(CRegion{*occluder});
+      scene.occluders.push_back(*occluder);
+    else if (window->shouldBlur() && omarchyAmbientReadsBlur(window))
+      omarchyAmbientAddBlur(window, scene);
   }
-  view.cursorOverWindow = omarchyAmbientCursorOverWindow(monitor, pointer.value_or(omarchyAmbientPointer()));
 
   // Bars and panels above the windows hide the background too. A layer that
   // spans the whole output is a launcher or a picker that dims what is under
   // it, not something that hides it. Neither counts as an opaque occluder:
   // a translucent bar keeps its blur live.
-  for (uint32_t level = OMARCHY_AMBIENT_LAYER_TOP; level < monitor->m_layerSurfaceLayers.size() && !view.bare.empty(); level++) {
+  for (uint32_t level = 0; level < monitor->m_layerSurfaceLayers.size(); level++) {
     for (const auto &ref : monitor->m_layerSurfaceLayers[level]) {
       const auto layer = ref.lock();
       if (!layer || !layer->mapped() || layer->m_namespace.starts_with("omarchy-ambient"))
         continue;
-      if (layer->m_geometry.w >= view.output.w && layer->m_geometry.h >= view.output.h)
-        continue;
-      view.bare.subtract(CRegion{layer->m_geometry});
+      if (level >= OMARCHY_AMBIENT_LAYER_TOP && (layer->m_geometry.w < scene.output.w || layer->m_geometry.h < scene.output.h))
+        scene.cuts.push_back(layer->m_geometry);
+      if (layer->shouldBlur() && omarchyAmbientReadsBlur(layer))
+        scene.blurs.push_back(layer->m_geometry);
     }
   }
 
-  view.bare.intersect(view.output);
-  view.unoccluded.intersect(view.output);
-  view.visible = omarchyAmbientArea(view.bare) * 100.0 / outputArea;
-  const auto threshold = std::max<Config::INTEGER>(0, g_pOmarchyAmbient->minVisible->value());
-  const bool shows = threshold == 0 ? view.visible > 0 : view.visible >= double(threshold);
-  view.state = shows ? eOmarchyAmbientState::VISIBLE : eOmarchyAmbientState::COVERED;
+  auto &view = cache.view;
+  if (!cache.valid || !omarchyAmbientSameScene(cache.scene, scene)) {
+    std::swap(cache.scene, cache.next);
+    const auto &now = cache.scene;
+    view.output = now.output;
+    view.bare.clear();
+    view.unoccluded.clear();
+    view.blur.clear();
+    view.visible = 0;
+    if (live) {
+      view.bare = CRegion{now.output};
+      for (const auto &box : now.cuts) {
+        if (view.bare.empty())
+          break;
+        view.bare.subtract(CRegion{box});
+      }
+      view.unoccluded = CRegion{now.output};
+      for (const auto &box : now.occluders)
+        view.unoccluded.subtract(CRegion{box});
+      view.bare.intersect(now.output);
+      view.unoccluded.intersect(now.output);
+      view.visible = omarchyAmbientArea(view.bare) * 100.0 / outputArea;
+    }
+    for (const auto &box : now.blurs)
+      view.blur.add(box);
+    view.blur.intersect(now.output);
+    view.version = ++g.lookVersion;
+    cache.valid = true;
+  }
+
+  if (live) {
+    const auto threshold = std::max<Config::INTEGER>(0, g.minVisible->value());
+    const bool shows = threshold == 0 ? view.visible > 0 : view.visible >= double(threshold);
+    view.state = shows ? eOmarchyAmbientState::VISIBLE : eOmarchyAmbientState::COVERED;
+  } else {
+    view.state = mode;
+  }
+  view.cursorOverWindow = live && cursorOverWindow;
   return view;
 }
 
-// Is there anything on the output that blurs what is under it? Only then is
-// the blur behind it worth recomputing when the background changes. Windows
-// already counted as solid occluders do not drive live blur.
-static bool omarchyAmbientBlurSeen(const PHLMONITOR &monitor) {
-  for (const auto &window : Desktop::windowState()->windows()) {
-    if (omarchyAmbientShowingOn(window) == monitor && window->shouldBlur() && !omarchyAmbientOccluder(window))
-      return true;
-  }
-  for (uint32_t level = 0; level < monitor->m_layerSurfaceLayers.size(); level++) {
-    for (const auto &ref : monitor->m_layerSurfaceLayers[level]) {
-      const auto layer = ref.lock();
-      if (layer && layer->mapped() && !layer->m_namespace.starts_with("omarchy-ambient") && layer->shouldBlur())
-        return true;
-    }
-  }
-  return false;
+// Where a change of the background shows in the precomputed blur: where it
+// is read, grown by twice the blur's own reach, as Hyprland grows live blur.
+// The reach is in pixels; the regions are logical.
+static CRegion omarchyAmbientBlurReach(const PHLMONITOR &monitor, const SOmarchyAmbientView &view) {
+  CRegion reach = view.blur.copy();
+  if (reach.empty() || !g_pHyprRenderer)
+    return reach;
+  const double scale = monitor->m_scale > 0 ? monitor->m_scale : 1.0;
+  g_pHyprRenderer->expandBlurDamage(reach, float(2.0 / scale));
+  reach.expand(2);
+  return reach;
 }
 
 static void omarchyAmbientArmIn(const SP<CEventLoopTimer> &timer, OmarchyAmbientClock::duration delay) {
@@ -425,22 +557,25 @@ static void omarchyAmbientReportRects(const PHLMONITOR &monitor, const SOmarchyA
   }
 }
 
-static void omarchyAmbientReport(const PHLMONITOR &monitor, std::optional<Vector2D> pointer = std::nullopt) {
+// Sends what changed on an output that has an Ambient background, and hands
+// back the look it took; none for an output without one.
+static const SOmarchyAmbientView *omarchyAmbientReport(const PHLMONITOR &monitor, std::optional<Vector2D> pointer = std::nullopt) {
   if (!monitor || !g_pOmarchyAmbient)
-    return;
+    return nullptr;
   auto &g = *g_pOmarchyAmbient;
   if (!omarchyAmbientWatched(monitor)) {
     g.reported.erase(monitor->m_name);
     g.rectsReported.erase(monitor->m_name);
-    return;
+    return nullptr;
   }
-  const auto view = omarchyAmbientLook(monitor, pointer);
+  const auto &view = omarchyAmbientLook(monitor, pointer);
   const auto it = g.reported.find(monitor->m_name);
   if (it == g.reported.end() || it->second != view.state) {
     g.reported[monitor->m_name] = view.state;
     IPC::Socket2::sock()->postEvent({"ambient", std::format("{},{}", monitor->m_name, omarchyAmbientStateName(view.state))});
   }
   omarchyAmbientReportRects(monitor, view);
+  return &view;
 }
 
 static void omarchyAmbientReportAll() {
@@ -479,7 +614,7 @@ static IPC::Socket1::SResponse omarchyAmbientCommand(const IPC::Socket1::SReques
     out += "[";
   bool first = true;
   for (const auto &monitor : State::monitorState()->monitors()) {
-    const auto view = omarchyAmbientLook(monitor);
+    const auto &view = omarchyAmbientLook(monitor);
     const auto name = omarchyAmbientStateName(view.state);
     if (json) {
       out += std::format("{}{{\"name\":{},\"state\":\"{}\",\"visible\":{:.2f},\"ambient\":{},\"output_box\":[{},{},{},{}],\"visible_rects\":{},"
@@ -495,6 +630,14 @@ static IPC::Socket1::SResponse omarchyAmbientCommand(const IPC::Socket1::SReques
   if (json)
     out += "]";
   return {out};
+}
+
+// How long a background waits between two blur recomputes; none for 0.
+static std::optional<OmarchyAmbientClock::duration> omarchyAmbientBlurInterval() {
+  const auto fps = g_pOmarchyAmbient->blurFps->value();
+  if (fps <= 0)
+    return std::nullopt;
+  return std::chrono::duration_cast<OmarchyAmbientClock::duration>(std::chrono::duration<double>(1.0 / double(fps)));
 }
 
 // Before Hyprland handles a commit of an Ambient background. When the commit
@@ -537,7 +680,7 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   if (!wlSurface || wlSurface->resource() != surface)
     return;
 
-  const auto view = omarchyAmbientLook(monitor);
+  const auto &view = omarchyAmbientLook(monitor);
   // An output that is off draws nothing; it gets Hyprland's damage as usual,
   // ready for when it comes back on.
   if (view.state == eOmarchyAmbientState::OFF)
@@ -545,6 +688,12 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   g.commit.clip = view.unoccluded.copy().intersect(CRegion{layer->m_geometry});
   g.commit.geometry = layer->m_geometry;
   g.commit.clipped = true;
+  // The blur throttle looks at the same scene after the commit.
+  if (!g.commit.blurWasDirty && omarchyAmbientBlurInterval()) {
+    g.commit.reach = omarchyAmbientBlurReach(monitor, view);
+    g.commit.reachVersion = view.version;
+    g.commit.reachKnown = true;
+  }
 
   // A dmabuf keeps its damage until Hyprland takes it, so it is taken here
   // and put back clipped. An SHM buffer was uploaded already, and its damage
@@ -552,10 +701,13 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   if (surface->m_current.buffer && !surface->m_current.buffer->isSynchronous()) {
     CRegion damage = wlSurface->computeDamage(wlSurface->getSurfaceBoxGlobal());
     g.commit.surfaceDamage = !damage.empty();
+    g.commit.damage = damage.copy().translate(layer->m_geometry.pos());
     damage.intersect(g.commit.clip.copy().translate(-layer->m_geometry.pos()));
+    g.commit.kept = damage.copy().translate(layer->m_geometry.pos());
     surface->m_current.damage = damage;
     surface->m_current.bufferDamage.clear();
   } else {
+    g.commit.synchronous = true;
     g.commit.surfaceDamage = !surface->m_current.damage.empty() || !surface->m_current.bufferDamage.empty();
   }
 
@@ -563,31 +715,64 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   layer->m_geometry.h = 0;
 }
 
-// How long a background waits between two blur recomputes; none for 0.
-static std::optional<OmarchyAmbientClock::duration> omarchyAmbientBlurInterval() {
-  const auto fps = g_pOmarchyAmbient->blurFps->value();
-  if (fps <= 0)
-    return std::nullopt;
-  return std::chrono::duration_cast<OmarchyAmbientClock::duration>(std::chrono::duration<double>(1.0 / double(fps)));
-}
-
 // The background recomputes the blur behind translucent surfaces at most
-// blur_fps times a second, and not at all while nothing translucent shows it.
-static void omarchyAmbientThrottleBlur(const PHLMONITOR &monitor, bool wasDirty) {
+// blur_fps times a second, and only when what the commit changed lands where
+// a surface reads that blur. A change that lands elsewhere, or only under
+// opaque windows, leaves the blur where it is read right, and is kept as
+// stale until a recompute or something reading the blur moves onto it.
+static void omarchyAmbientThrottleBlur(const PHLMONITOR &monitor, const PHLLS &layer, SOmarchyAmbientCommit &commit) {
   auto &g = *g_pOmarchyAmbient;
   const auto interval = omarchyAmbientBlurInterval();
-  if (!interval || wasDirty || !monitor->m_blurFBDirty)
+  if (!interval || commit.blurWasDirty || !monitor->m_blurFBDirty)
     return;
   const auto now = OmarchyAmbientClock::now();
   auto &blur = g.blur[monitor->m_name];
-  blur.lastCommit = now;
-  if (!omarchyAmbientBlurSeen(monitor)) {
+
+  // What the commit damaged (effective) and what it changed in the
+  // background, hidden parts included (changed). Both global logical.
+  CRegion effective, changed;
+  if (commit.clipped) {
+    const auto resource = layer->m_layerSurface.lock();
+    const auto surface = resource ? resource->m_surface.lock() : nullptr;
+    const bool newBuffer = surface && surface->m_current.updated.bits.buffer;
+    if (!commit.synchronous) {
+      effective = std::move(commit.kept);
+      changed = std::move(commit.damage);
+      if (!commit.surfaceDamage && newBuffer) {
+        effective.add(commit.clip);
+        changed.add(commit.geometry);
+      }
+    } else if (commit.surfaceDamage || newBuffer) {
+      effective = commit.clip;
+      changed = CRegion{commit.geometry};
+    }
+  } else {
+    effective = CRegion{layer->m_geometry};
+    changed = CRegion{layer->m_geometry};
+  }
+  if (changed.empty() && effective.empty()) {
     monitor->m_blurFBDirty = false;
-    blur.unseen = true;
     return;
   }
+
+  if (commit.reachKnown) {
+    blur.reach = std::move(commit.reach);
+    blur.reachVersion = commit.reachVersion;
+  } else {
+    const auto &view = omarchyAmbientLook(monitor);
+    blur.reach = omarchyAmbientBlurReach(monitor, view);
+    blur.reachVersion = view.version;
+  }
+  if (effective.intersect(blur.reach).empty()) {
+    monitor->m_blurFBDirty = false;
+    blur.stale.add(changed);
+    return;
+  }
+
+  blur.lastCommit = now;
   if (now - blur.last < *interval) {
     monitor->m_blurFBDirty = false;
+    blur.stale.add(changed);
     blur.owed = true;
     if (!g.blurTimer->armed())
       omarchyAmbientArmIn(g.blurTimer, blur.last + *interval - now + OMARCHY_AMBIENT_BLUR_SETTLE);
@@ -595,12 +780,13 @@ static void omarchyAmbientThrottleBlur(const PHLMONITOR &monitor, bool wasDirty)
   }
   blur.last = now;
   blur.owed = false;
+  blur.stale.clear();
 }
 
 // After Hyprland handled the commit.
 static void omarchyAmbientAfterCommit(SOmarchyAmbientLayerHook &hook) {
   auto &g = *g_pOmarchyAmbient;
-  const auto commit = std::move(g.commit);
+  auto commit = std::move(g.commit);
   g.commit = {};
   const auto layer = hook.layer.lock();
   if (!commit.active || !layer || commit.layer != layer)
@@ -620,7 +806,7 @@ static void omarchyAmbientAfterCommit(SOmarchyAmbientLayerHook &hook) {
   }
 
   if (const auto monitor = commit.monitor.lock())
-    omarchyAmbientThrottleBlur(monitor, commit.blurWasDirty);
+    omarchyAmbientThrottleBlur(monitor, layer, commit);
 }
 
 static void omarchyAmbientBlurTick(SP<CEventLoopTimer> self, void *) {
@@ -643,6 +829,7 @@ static void omarchyAmbientBlurTick(SP<CEventLoopTimer> self, void *) {
     }
     blur.owed = false;
     blur.last = now;
+    blur.stale.clear();
     if (!monitor->m_blurFBDirty) {
       monitor->m_blurFBDirty = true;
       g_pHyprRenderer->damageMonitor(monitor);
@@ -652,15 +839,45 @@ static void omarchyAmbientBlurTick(SP<CEventLoopTimer> self, void *) {
     omarchyAmbientArmIn(self, *next);
 }
 
-// Something translucent showed up where the blur was held back for having
-// nobody to show it to.
-static void omarchyAmbientBlurCatchUp(const PHLMONITOR &monitor) {
-  const auto it = g_pOmarchyAmbient->blur.find(monitor->m_name);
-  if (it == g_pOmarchyAmbient->blur.end() || !it->second.unseen || !omarchyAmbientBlurSeen(monitor))
+// Before a frame: something that reads the precomputed blur moved, grew or
+// showed up where the background changed without the blur seeing it. It gets
+// the blur recomputed: at once when nothing read the blur before, otherwise
+// within blur_fps, like any other change.
+static void omarchyAmbientBlurCatchUp(const PHLMONITOR &monitor, const SOmarchyAmbientView &view) {
+  auto &g = *g_pOmarchyAmbient;
+  const auto it = g.blur.find(monitor->m_name);
+  if (it == g.blur.end() || it->second.stale.empty())
     return;
-  it->second.unseen = false;
-  it->second.last = OmarchyAmbientClock::now();
-  monitor->m_blurFBDirty = true;
+  auto &blur = it->second;
+  // The next recompute, whenever it comes, sees every change made so far.
+  if (monitor->m_blurFBDirty) {
+    blur.stale.clear();
+    return;
+  }
+  if (view.version == blur.reachVersion)
+    return;
+  auto reach = omarchyAmbientBlurReach(monitor, view);
+  const bool unseen = blur.reach.empty();
+  const bool moved = !reach.copy().subtract(blur.reach).intersect(blur.stale).empty();
+  blur.reach = std::move(reach);
+  blur.reachVersion = view.version;
+  if (!moved)
+    return;
+  const auto now = OmarchyAmbientClock::now();
+  const auto interval = omarchyAmbientBlurInterval();
+  if (unseen || !interval || now - blur.last >= *interval) {
+    blur.stale.clear();
+    blur.owed = false;
+    blur.last = now;
+    // Hyprland's own check before this frame ran already; the frame redraws
+    // the whole output so the recompute has all of it to blur.
+    monitor->m_blurFBDirty = true;
+    g_pHyprRenderer->damageMonitor(monitor);
+    return;
+  }
+  blur.owed = true;
+  if (!g.blurTimer->armed())
+    omarchyAmbientArmIn(g.blurTimer, blur.last + *interval - now + OMARCHY_AMBIENT_BLUR_SETTLE);
 }
 
 // Hyprutils signals call their listeners in the order they were added, and
@@ -820,8 +1037,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
   g.listeners.push_back(events.render.pre.listen([](PHLMONITOR monitor) {
     if (!monitor)
       return;
-    omarchyAmbientReport(monitor);
-    omarchyAmbientBlurCatchUp(monitor);
+    if (const auto view = omarchyAmbientReport(monitor))
+      omarchyAmbientBlurCatchUp(monitor, *view);
   }));
   // A hardware cursor moves without drawing a frame. Only the pointer
   // entering or leaving a window is looked into, and not again while a
@@ -844,6 +1061,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pOmarchyAmbient->reported.erase(monitor->m_name);
     g_pOmarchyAmbient->rectsReported.erase(monitor->m_name);
     g_pOmarchyAmbient->blur.erase(monitor->m_name);
+    g_pOmarchyAmbient->looks.erase(monitor->m_name);
   }));
   g.listeners.push_back(events.config.reloaded.listen([] { omarchyAmbientReportAll(); }));
 

@@ -126,6 +126,12 @@ event_is() {
   return 1
 }
 events_count() { grep -c "^ambient>>" "$events"; }
+# Every state event for the monitor after the first $1 is $2.
+events_since_are() {
+  local others
+  others=$(grep "^ambient>>" "$events" | tail -n +"$(($1 + 1))" | grep -vc "^ambient>>$monitor,$2\$")
+  [[ $others == 0 ]] || { echo "     other events: $(grep "^ambient>>" "$events" | tail -n +"$(($1 + 1))" | tr '\n' ' ')"; return 1; }
+}
 rects_count() { grep -c "^ambient_rects>>$monitor\$" "$events"; }
 # Waits up to two seconds for more ambient_rects events than $1.
 rects_after() {
@@ -248,12 +254,15 @@ wait_windows 0
 check "closing the window shows it" event_is visible
 
 # The output turning off draws no frame; the once a second check sees it.
+before=$(events_count)
 dispatch "hl.dsp.dpms({ action = \"disable\", monitor = \"$monitor\" })"
 check "an output that turns off is off" event_is off
+check "with no other state on the way" events_since_are "$before" off
 dispatch "hl.dsp.dpms({ action = \"enable\", monitor = \"$monitor\" })"
 check "and back on, visible" event_is visible
 
 # The lock screen. The helper holds the lock until its stdin closes.
+before=$(events_count)
 mkfifo "$scratch/lock.in"
 "$scratch/lock" <"$scratch/lock.in" >"$scratch/lock.out" 2>&1 &
 lock=$!
@@ -261,6 +270,7 @@ exec 7>"$scratch/lock.in"
 for _ in $(seq 30); do grep -q locked "$scratch/lock.out" && break; sleep .1; done
 check "the lock helper locked" grep -q "^locked" "$scratch/lock.out"
 check "a locked session is locked" event_is locked
+check "with no other state on the way" events_since_are "$before" locked
 check "locked, nothing shows" json_is '.visible_rects == [] and .opaque_visible_rects == []'
 exec 7>&-
 for _ in $(seq 30); do kill -0 "$lock" 2>/dev/null || break; sleep .1; done
@@ -283,12 +293,36 @@ wait_windows 0
 # every frame. With debug:log_damage Hyprland logs each damage it adds.
 if command -v weston-simple-egl >/dev/null; then
   log=$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/hyprland.log
+  # Hyprland writes its log through a buffer, so a line can land in the
+  # file well after it happened. A mark is a hyprctl call, which the log
+  # records as "accepted fd N from pid P"; what lies between two marks in
+  # the file happened between them.
+  log_mark() {
+    local p
+    hyprctl version >/dev/null &
+    p=$!
+    wait "$p"
+    echo "$p"
+  }
+  # How often the log says $3 between marks $1 and $2, once $2 is written.
+  log_between() {
+    local i
+    for i in $(seq 300); do
+      grep -q "from pid $2\$" "$log" && break
+      hyprctl version >/dev/null
+    done
+    awk -v a="from pid $1" -v b="from pid $2" -v pat="$3" '
+      substr($0, length($0) - length(a) + 1) == a { on = 1; next }
+      substr($0, length($0) - length(b) + 1) == b { exit }
+      on && index($0, pat) { n++ }
+      END { print n + 0 }' "$log"
+  }
   # How often the log says $1 over the next second.
   damage_since() {
-    local mark
-    mark=$(wc -l <"$log")
+    local from
+    from=$(log_mark)
     sleep 1
-    tail -n +"$((mark + 1))" "$log" | grep -c -- "$1"
+    log_between "$from" "$(log_mark)" "$1"
   }
   # Hyprland's damage for the whole surface, and the surface's own damage.
   whole='Damage: Box: xy: 0, 0 wh: 1280, 720'
@@ -363,6 +397,73 @@ if command -v weston-simple-egl >/dev/null; then
   n=$(awk '/Damage: Box: xy: 0, 0 wh: 0, 0/ { n = 0; next } /Damage: Monitor/ { n++ } END { print n + 0 }' "$log")
   check "a stopped scene gets the blur it was owed ($n)" [ "$n" -ge 1 ]
   kill -CONT "$background"
+
+  # The blur is recomputed only for a change that lands where it is read.
+  # The blurred window tiles on the left, an opaque one on the right, and a
+  # floating opaque one hides all but a strip at the right edge: the
+  # background still changes there, far from the blurred window.
+  dispatch 'hl.dsp.cursor.move({ x = 1200, y = 360 })'
+  foot --app-id=side -e sleep 600 >/dev/null 2>&1 &
+  pids+=($!)
+  wait_windows 2
+  check "the blurred window tiles on the left" \
+    bash -c "hyprctl clients -j | jq -e '.[] | select(.pid == $glass) | .at[0] + .size[0] < 700' >/dev/null"
+  foot --app-id=lid -e sleep 600 >/dev/null 2>&1 &
+  pids+=($!)
+  wait_windows 3
+  dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:lid" })'
+  dispatch 'hl.dsp.window.resize({ window = "class:lid", x = 1300, y = 1000 })'
+  dispatch 'hl.dsp.window.move({ window = "class:lid", x = -100, y = -100 })'
+  sleep .5
+  check "the opaque windows leave the background only at the right edge" \
+    json_is '(.opaque_visible_rects | length > 0) and all(.opaque_visible_rects[]; .[0] >= 1100)'
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 0 } } })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "blur_fps = 0: the strip still redraws the output on every commit ($n a second)" [ "$n" -gt 15 ]
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60 } } })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "blur_fps = 60: a change far from the blurred window redraws nothing ($n)" [ "$n" = 0 ]
+  # The background keeps changing in the strip without the blur seeing it.
+  # With the scene stopped, the blurred window growing over what changed
+  # gets the blur recomputed; with nothing unseen, the same move asks for
+  # none. A resize, unlike a close, changes no focus, so Hyprland itself
+  # damages no whole output for it.
+  glass_width() { hyprctl clients -j | jq ".[] | select(.pid == $glass) | .size[0]"; }
+  # Damage: Monitor over the second after the blurred window is resized to $1.
+  widen_glass() {
+    local from
+    kill -STOP "$background"
+    sleep .3
+    from=$(log_mark)
+    dispatch "hl.dsp.window.resize({ window = \"pid:$glass\", x = $1, y = 700 })"
+    sleep 1
+    log_between "$from" "$(log_mark)" 'Damage: Monitor'
+    kill -CONT "$background"
+  }
+  before=$(glass_width)
+  n=$(widen_glass 850)
+  check "a blurred window growing over what changed unseen gets the blur ($n)" [ "$n" -ge 1 -a "$(glass_width)" -gt "$before" ]
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 0 } } })'
+  sleep .5
+  before=$(glass_width)
+  n=$(widen_glass 1000)
+  check "with nothing unseen, the same move gets none ($n)" [ "$n" = 0 -a "$(glass_width)" -gt "$before" ]
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60 } } })'
+  sleep .5
+  dispatch 'hl.dsp.window.resize({ window = "class:lid", x = 1500, y = 1000 })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "a change hidden under opaque windows redraws nothing either ($n)" [ "$n" = 0 ]
+  dispatch 'hl.dsp.window.close({ window = "class:side" })'
+  dispatch 'hl.dsp.window.close({ window = "class:lid" })'
+  wait_windows 1
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "uncovered, the blurred window gets its blur again ($n a second)" [ "$n" -ge 10 ]
+  check "Hyprland survives the spatial blur throttle" kill -0 "$hyprland"
+
   kill "$glass"
   wait_windows 0
   eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 30 } } })'
