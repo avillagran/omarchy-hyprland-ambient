@@ -454,17 +454,33 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
 
   // Bars and panels above the windows hide the background too. A layer that
   // spans the whole output is a launcher or a picker that dims what is under
-  // it, not something that hides it. Neither counts as an opaque occluder:
-  // a translucent bar keeps its blur live.
+  // it, not something that hides it. Hidden or offscreen layers (such as a
+  // hidden dock) and click-through regions with an empty input mask (such as
+  // an idle notification overlay) do not hide it either. Neither counts as an
+  // opaque occluder: a translucent bar keeps its blur live.
   for (uint32_t level = 0; level < monitor->m_layerSurfaceLayers.size(); level++) {
     for (const auto &ref : monitor->m_layerSurfaceLayers[level]) {
       const auto layer = ref.lock();
-      if (!layer || !layer->mapped() || layer->m_namespace.starts_with("omarchy-ambient"))
+      if (!layer || !layer->mapped() || !layer->alphaNonZero() || layer->m_namespace.starts_with("omarchy-ambient"))
         continue;
-      if (level >= OMARCHY_AMBIENT_LAYER_TOP && (layer->m_geometry.w < scene.output.w || layer->m_geometry.h < scene.output.h))
-        scene.cuts.push_back(layer->m_geometry);
+      const auto box = layer->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+      if (box.w <= 0 || box.h <= 0 || !box.overlaps(scene.output))
+        continue;
+      if (level >= OMARCHY_AMBIENT_LAYER_TOP && (box.w < scene.output.w || box.h < scene.output.h)) {
+        const auto wl = layer->wlSurface();
+        const auto res = wl ? wl->resource() : nullptr;
+        if (res && !res->m_current.inputIsInfinite) {
+          for (const auto &rect : res->m_current.input.getRects()) {
+            const CBox part = CBox{box.x + rect.x1, box.y + rect.y1, double(rect.x2 - rect.x1), double(rect.y2 - rect.y1)}.intersection(box);
+            if (part.w > 0 && part.h > 0 && part.overlaps(scene.output))
+              scene.cuts.push_back(part);
+          }
+        } else {
+          scene.cuts.push_back(box);
+        }
+      }
       if (layer->shouldBlur() && omarchyAmbientReadsBlur(layer))
-        scene.blurs.push_back(layer->m_geometry);
+        scene.blurs.push_back(box);
     }
   }
 

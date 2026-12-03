@@ -1,7 +1,7 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-hyprland-ambient
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Tells Omarchy Ambient where its live background can be seen"
 arch=('x86_64' 'aarch64')

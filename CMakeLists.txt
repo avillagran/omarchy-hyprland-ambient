@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.27)
 
 project(omarchy-hyprland-ambient
   DESCRIPTION "Tells Omarchy Ambient where its live background can be seen"
-  VERSION 0.1.0
+  VERSION 0.1.1
   LANGUAGES CXX
 )
 
