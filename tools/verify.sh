@@ -390,6 +390,14 @@ if command -v weston-simple-egl >/dev/null; then
   sleep .5
   n=$(damage_since 'Damage: Monitor')
   check "blur_fps = 2: about twice a second ($n)" [ "$n" -ge 1 -a "$n" -le 5 ]
+  # blur_fps_rest caps full-output blur recomputes while the pointer is over a window.
+  dispatch 'hl.dsp.cursor.move({ x = 640, y = 360 })'
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60, blur_fps_rest = 2 } } })'
+  sleep .5
+  n=$(damage_since 'Damage: Monitor')
+  check "blur_fps_rest = 2 over window caps blur recomputes ($n)" [ "$n" -ge 1 -a "$n" -le 5 ]
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 2, blur_fps_rest = 0 } } })'
+  sleep .5
   # The scene stopping on a frame the blur never saw: one more recompute.
   # Logged in order, though not at once: count what follows the last commit.
   kill -STOP "$background"
@@ -450,7 +458,7 @@ if command -v weston-simple-egl >/dev/null; then
   before=$(glass_width)
   n=$(widen_glass 1000)
   check "with nothing unseen, the same move gets none ($n)" [ "$n" = 0 -a "$(glass_width)" -gt "$before" ]
-  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60 } } })'
+  eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60, blur_fps_rest = 0 } } })'
   sleep .5
   dispatch 'hl.dsp.window.resize({ window = "class:lid", x = 1500, y = 1000 })'
   sleep .5

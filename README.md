@@ -95,7 +95,7 @@ A frame that brings a new buffer but declares no damage gets `opaque_visible_rec
 
 ## Cost
 
-Before each frame on an output with an Ambient background, and on each frame the background commits, the plugin walks the windows and bars and collects their boxes. The rectangle work only runs when those boxes changed since the last look. A commit and the frame that follows it share one result, and so does a desktop where nothing moves. While the pointer moves, it only checks whether the pointer entered or left a window. It also rechecks once a second while a background exists, to notice an output turning off, since an output that is off draws no frames. Outputs without an Ambient background cost nothing.
+Before each frame on an output with an Ambient background, and on each frame the background commits, the plugin walks the windows and bars and collects their boxes. The rectangle work only runs when those boxes changed since the last look. A commit and the frame that follows it share one result, and so does a desktop where nothing moves. While the pointer moves, it hit-tests the cached window boxes in O(1) without rebuilding regions. The 1 Hz liveness timer arms only while at least one watched output is `visible` (zero idle wakeups when `covered`, `off`, or `locked`), and the blur catch-up timer disarms whenever no output owes a frame. Outputs without an Ambient background cost nothing.
 
 ## Settings
 
@@ -105,6 +105,7 @@ hl.config({ plugin = { ambient = {
   see_through = false,  -- true: translucent windows leave the background showing
   clip_damage = true,   -- redraw a background only where no opaque window hides it
   blur_fps = 15,        -- most times a second a background may make Hyprland recompute the blur (0-240; 0: every frame)
+  blur_fps_rest = 3,    -- lower blur_fps cap while the pointer rests over an application window (0-240; 0: use blur_fps)
   occlude_opacity = 95, -- minimum window opacity percent treated as solid behind it (100: strictly opaque surfaces only)
 } } })
 ```
