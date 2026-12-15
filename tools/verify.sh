@@ -30,7 +30,8 @@ check() {
 
 cleanup() {
   local pid
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
+  # A scene left stopped (kill -STOP) takes the signal only once it runs again.
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null && kill -CONT "$pid" 2>/dev/null; done
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -324,6 +325,21 @@ if command -v weston-simple-egl >/dev/null; then
     sleep 1
     log_between "$from" "$(log_mark)" "$1"
   }
+  # How often the log says $2 after the last time it says $1. The mark makes
+  # sure everything up to now is in the file before it is counted.
+  log_after_last() {
+    local to i
+    to=$(log_mark)
+    for i in $(seq 300); do
+      grep -q "from pid $to\$" "$log" && break
+      hyprctl version >/dev/null
+    done
+    awk -v reset="$1" -v pat="$2" -v b="from pid $to" '
+      substr($0, length($0) - length(b) + 1) == b { exit }
+      index($0, reset) { n = 0; next }
+      index($0, pat) { n++ }
+      END { print n + 0 }' "$log"
+  }
   # Hyprland's damage for the whole surface, and the surface's own damage.
   whole='Damage: Box: xy: 0, 0 wh: 1280, 720'
   own='Damage: Surface'
@@ -402,7 +418,7 @@ if command -v weston-simple-egl >/dev/null; then
   # Logged in order, though not at once: count what follows the last commit.
   kill -STOP "$background"
   sleep 1.5
-  n=$(awk '/Damage: Box: xy: 0, 0 wh: 0, 0/ { n = 0; next } /Damage: Monitor/ { n++ } END { print n + 0 }' "$log")
+  n=$(log_after_last 'Damage: Box: xy: 0, 0 wh: 0, 0' 'Damage: Monitor')
   check "a stopped scene gets the blur it was owed ($n)" [ "$n" -ge 1 ]
   kill -CONT "$background"
 
@@ -460,6 +476,32 @@ if command -v weston-simple-egl >/dev/null; then
   check "with nothing unseen, the same move gets none ($n)" [ "$n" = 0 -a "$(glass_width)" -gt "$before" ]
   eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 60, blur_fps_rest = 0 } } })'
   sleep .5
+  # The same while a scene keeps committing. A background that does not wait
+  # for the compositor (-b) commits a dozen times and more between two
+  # frames, so a commit, not a frame, is first to see the blurred window in
+  # its new place. Its commits change the middle of the output, hidden under
+  # the floating window, and land nowhere the blur is read; the blurred
+  # window growing over that middle still has to get the blur recomputed.
+  kill -STOP "$background"
+  OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-rush LD_PRELOAD=$scratch/build/omarchy-ambient-layer.so \
+    weston-simple-egl -b -d 1000 >/dev/null 2>&1 &
+  rush=$!
+  pids+=($rush)
+  for _ in $(seq 50); do hyprctl layers -j | grep -q '"omarchy-ambient-rush"' && break; sleep .1; done
+  dispatch "hl.dsp.window.resize({ window = \"pid:$glass\", x = 500, y = 700 })"
+  sleep .7
+  n=$(damage_since 'Damage: Box: xy: 0, 0 wh: 0, 0')
+  check "a background that does not wait commits many times a frame ($n a second)" [ "$n" -gt 200 ]
+  before=$(glass_width)
+  from=$(log_mark)
+  dispatch "hl.dsp.window.resize({ window = \"pid:$glass\", x = 850, y = 700 })"
+  sleep 1
+  n=$(log_between "$from" "$(log_mark)" 'Damage: Monitor')
+  check "a commit that finds the blurred window grown over what changed unseen gets the blur ($n)" [ "$n" -ge 1 -a "$(glass_width)" -gt "$before" ]
+  kill "$rush"
+  for _ in $(seq 50); do hyprctl layers -j | grep -q '"omarchy-ambient-rush"' || break; sleep .1; done
+  kill -CONT "$background"
+  sleep .5
   dispatch 'hl.dsp.window.resize({ window = "class:lid", x = 1500, y = 1000 })'
   sleep .5
   n=$(damage_since 'Damage: Monitor')
@@ -471,6 +513,37 @@ if command -v weston-simple-egl >/dev/null; then
   n=$(damage_since 'Damage: Monitor')
   check "uncovered, the blurred window gets its blur again ($n a second)" [ "$n" -ge 10 ]
   check "Hyprland survives the spatial blur throttle" kill -0 "$hyprland"
+
+  # The blur's reach follows decoration:blur the moment it is set, with no
+  # window moving and no config reloading. With xray a floating window reads
+  # the precomputed blur too: a small one at the left edge, while the scene
+  # changes only the middle half of the output (weston-simple-egl's damage),
+  # 107 pixels from it. The reach is 34 pixels with size 8 and one pass, 226
+  # with three passes and 162 with size 40.
+  blur() { eval_lua "hl.config({ decoration = { blur = { $1 } } })"; sleep .5; }
+  blur 'size = 8, passes = 1, xray = true'
+  dispatch "hl.dsp.window.float({ action = \"toggle\", window = \"pid:$glass\" })"
+  dispatch "hl.dsp.window.resize({ window = \"pid:$glass\", x = 200, y = 300 })"
+  dispatch "hl.dsp.window.move({ window = \"pid:$glass\", x = 10, y = 210 })"
+  sleep .5
+  check "the blurred window floats at the left edge, beside what the scene changes" \
+    bash -c "hyprctl clients -j | jq -e '.[] | select(.pid == $glass) | .floating and .at == [10, 210] and .size == [200, 300]' >/dev/null"
+  n=$(damage_since 'Damage: Monitor')
+  check "the scene changes nothing within the blur's reach ($n)" [ "$n" = 0 ]
+  blur 'passes = 3'
+  n=$(damage_since 'Damage: Monitor')
+  check "more blur passes reach what it changes at once ($n a second)" [ "$n" -ge 10 ]
+  blur 'passes = 1'
+  n=$(damage_since 'Damage: Monitor')
+  check "and back, out of reach again ($n)" [ "$n" = 0 ]
+  blur 'size = 40'
+  n=$(damage_since 'Damage: Monitor')
+  check "a larger blur size reaches it at once too ($n a second)" [ "$n" -ge 10 ]
+  blur 'size = 8'
+  n=$(damage_since 'Damage: Monitor')
+  check "and back ($n)" [ "$n" = 0 ]
+  blur 'xray = false'
+  check "Hyprland survives the blur's reach changing" kill -0 "$hyprland"
 
   kill "$glass"
   wait_windows 0
