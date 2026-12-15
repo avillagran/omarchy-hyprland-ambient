@@ -148,7 +148,7 @@ tools/verify
 
 This builds the plugin in a podman image that has Hyprland, labwc, foot and weston, then checks it in a Hyprland nested in a headless labwc inside the container. Nothing reaches your session or your screen. On an NVIDIA machine, the image also needs the `nvidia-utils` that matches the host's driver.
 
-The checks run 76 cases:
+The checks run 86 cases:
 
 - loading, plus unloading and loading again three times;
 - tiled, floating and fullscreen windows, and workspace switches;
