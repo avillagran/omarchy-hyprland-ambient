@@ -1,6 +1,8 @@
 // A stand-in for an Ambient background: a black layer surface over the whole
 // output, on the layer and with the namespace Ambient gives its own, until
 // stdin closes, or for good with BACKGROUND_FOREVER set. Test helper only.
+// With BACKGROUND_BAR="<height> <top margin>" it is a translucent bar
+// instead: full width, that tall, that far from the top.
 //
 //   background <namespace> [bottom|background|top|overlay]
 #define _GNU_SOURCE
@@ -18,6 +20,7 @@ static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct zwlr_layer_shell_v1 *layer_shell;
 static struct wl_surface *surface;
+static int bar;
 
 static void global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version) {
   (void)data;
@@ -46,7 +49,16 @@ static void configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t 
   if (fd < 0 || ftruncate(fd, size) < 0)
     return;
   struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-  struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, (int)width, (int)height, stride, WL_SHM_FORMAT_XRGB8888);
+  struct wl_buffer *buffer =
+      wl_shm_pool_create_buffer(pool, 0, (int)width, (int)height, stride, bar ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
+  if (bar) {
+    uint32_t *pixels = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (pixels != MAP_FAILED) {
+      for (int i = 0; i < size / 4; i++)
+        pixels[i] = 0x80202020; // premultiplied, half transparent
+      munmap(pixels, (size_t)size);
+    }
+  }
   wl_shm_pool_destroy(pool);
   close(fd);
   wl_surface_attach(surface, buffer, 0, 0);
@@ -87,8 +99,16 @@ int main(int argc, char **argv) {
   surface = wl_compositor_create_surface(compositor);
   struct zwlr_layer_surface_v1 *layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, surface, NULL, level, argv[1]);
   zwlr_layer_surface_v1_add_listener(layer, &layer_listener, NULL);
-  zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+  int bar_height = 0, bar_margin = 0;
+  if (getenv("BACKGROUND_BAR") && sscanf(getenv("BACKGROUND_BAR"), "%d %d", &bar_height, &bar_margin) >= 1 && bar_height > 0) {
+    bar = 1;
+    zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_size(layer, 0, (uint32_t)bar_height);
+    zwlr_layer_surface_v1_set_margin(layer, bar_margin, 0, 0, 0);
+  } else {
+    zwlr_layer_surface_v1_set_anchor(layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+  }
   zwlr_layer_surface_v1_set_exclusive_zone(layer, -1);
   wl_surface_commit(surface);
 

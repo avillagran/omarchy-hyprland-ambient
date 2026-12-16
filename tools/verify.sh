@@ -43,6 +43,23 @@ cc -O1 -I"$scratch/build" "$tools/lock.c" "$scratch/build/ext-session-lock-v1.c"
 cc -O1 -I"$scratch/build" "$tools/background.c" "$scratch/build/wlr-layer-shell-unstable-v1.c" "$scratch/build/xdg-shell.c" \
   -lwayland-client -o "$scratch/background" || exit 1
 
+# The plugin's decisions that need no compositor (logic.hpp).
+g++ -std=c++23 -O1 -Wall -Wextra -I"$tools/.." $(pkg-config --cflags libdrm) "$tools/unit.cpp" -o "$scratch/unit" || exit 1
+# An NV12 video background on dmabufs, and a screenshot of one pixel.
+proto=$scratch/proto
+mkdir -p "$proto"
+for xml in "$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/linux-dmabuf/linux-dmabuf-v1.xml" "$tools/protocol/wlr-screencopy-unstable-v1.xml"; do
+  base=$(basename "$xml" .xml)
+  wayland-scanner client-header "$xml" "$proto/$base-client.h" && wayland-scanner private-code "$xml" "$proto/$base.c" || exit 1
+done
+cc -O1 -I"$proto" -I"$scratch/build" $(pkg-config --cflags libdrm) "$tools/nv12.c" "$proto/linux-dmabuf-v1.c" \
+  "$scratch/build/wlr-layer-shell-unstable-v1.c" "$scratch/build/xdg-shell.c" -lwayland-client -lgbm -o "$scratch/nv12" || exit 1
+cc -O1 -I"$proto" "$tools/shot.c" "$proto/wlr-screencopy-unstable-v1.c" -lwayland-client -o "$scratch/shot" || exit 1
+
+while read -r status rest; do
+  if [[ $status == ok ]]; then ok "$rest"; else bad "$rest"; fi
+done < <("$scratch/unit")
+
 # A layer surface that lives until its stdin closes: start_layer <fd> <namespace> [layer]
 start_layer() {
   local fd=$1
@@ -81,6 +98,8 @@ hl.config({
   -- logs on, so debug:log_damage can show what an Ambient commit damages
   debug = { disable_logs = false },
 })
+-- A translucent bar Hyprland blurs live, for glass_hold_fps.
+hl.layer_rule({ name = "glass-bar-blur", match = { namespace = "^glass-bar$" }, blur = true })
 EOF
 Hyprland --config "$scratch/hyprland.lua" >"$scratch/hyprland.log" 2>&1 &
 hyprland=$!
@@ -142,6 +161,30 @@ rects_after() {
 }
 # The output's JSON entry satisfies the jq expression $1.
 json_is() { hyprctl ambient -j | jq -e --arg m "$monitor" ".[] | select(.name == \$m) | $1" >/dev/null; }
+# One value of hyprctl ambient caps.
+caps() { hyprctl ambient caps | awk -F= -v k="$1" '$1 == k { print $2 }'; }
+# How much caps value $1 grew over the next $2 seconds (default 1).
+caps_delta() {
+  local from
+  from=$(caps "$1")
+  sleep "${2:-1}"
+  echo $(($(caps "$1") - from))
+}
+# Two caps counters over the same second: "<growth of $1> <growth of $2>".
+caps_deltas() {
+  local a b
+  a=$(caps "$1") b=$(caps "$2")
+  sleep "${3:-1}"
+  echo "$(($(caps "$1") - a)) $(($(caps "$2") - b))"
+}
+# The pixel at $1 $2 is within $6 of R G B $3 $4 $5.
+pixel_near() {
+  local got r g b
+  got=$("$scratch/shot" "$1" "$2") || { echo "     no screenshot"; return 1; }
+  read -r r g b <<<"$got"
+  echo "     pixel ($1, $2): $got, want $3 $4 $5 (+-$6)"
+  (((r - $3) ** 2 <= $6 ** 2 && (g - $4) ** 2 <= $6 ** 2 && (b - $5) ** 2 <= $6 ** 2))
+}
 area() { hyprctl ambient -j | jq --arg m "$monitor" ".[] | select(.name == \$m) | .$1 | map(.[2] * .[3]) | add // 0"; }
 windows() { hyprctl clients -j | jq length; }
 wait_windows() {
@@ -180,6 +223,20 @@ check "all of it" [ "$(share)" = 100.00 ]
 check "json lists the output with no Ambient background" \
   bash -c "hyprctl ambient -j | jq -e '.[0] | .name == \"$monitor\" and .state == \"visible\" and .ambient == false' >/dev/null"
 check "no events without an Ambient background" [ "$(events_count)" = 0 ]
+
+# What this build can do: hyprctl ambient caps, beside the unchanged
+# OUTPUT STATE PCT lines of hyprctl ambient.
+check "hyprctl ambient keeps its OUTPUT STATE PCT lines" \
+  bash -c "hyprctl ambient | awk 'NF && !(NF == 3 && \$2 ~ /^(visible|covered|off|locked)\$/ && \$3 ~ /^[0-9]+\\.[0-9][0-9]\$/) { bad = 1 } END { exit bad }'"
+check "hyprctl ambient caps unlocks NV12 through GL_TEXTURE_EXTERNAL_OES (nv12_ext=$(caps nv12_ext), $(caps nv12_ext_reason))" [ "$(caps nv12_ext)" = 1 ]
+check "caps tells clients to import YUV with create_immed" [ "$(caps yuv_import)" = create_immed ]
+check "caps in JSON" bash -c "hyprctl -j ambient caps | jq -e '.nv12_ext == 1 and .scene_gate == 1 and .glass_hold_fps == 0 and (.arch | type == \"string\")' >/dev/null"
+check "glass_hold_fps is off and scene_gate on by default" [ "$(caps glass_hold_fps) $(caps scene_gate)" = "0 1" ]
+# Hyprland 0.57 has no keyword request; the plugin answers it for its values.
+check "hyprctl keyword sets glass_hold_fps at once" bash -c '[ "$(hyprctl keyword plugin:ambient:glass_hold_fps 5)" = ok ] && [ "$(hyprctl ambient caps | sed -n "s/^glass_hold_fps=//p")" = 5 ]'
+check "hyprctl keyword clamps to the value's range" bash -c 'hyprctl keyword plugin:ambient:glass_hold_fps 9999 >/dev/null && [ "$(hyprctl ambient caps | sed -n "s/^glass_hold_fps=//p")" = 240 ]'
+hyprctl keyword plugin:ambient:glass_hold_fps 0 >/dev/null
+check "caps counts revalidation walks apart" bash -c 'hyprctl -j ambient caps | jq -e "(.scene_revalidated | type == \"number\") and .scene_revalidated <= .scene_walks and (.yuv_reattach == 0 or .yuv_reattach == 1)" >/dev/null'
 
 # A window with no Ambient background gets no events either.
 foot --app-id=plain -e sleep 600 >/dev/null 2>&1 &
@@ -420,6 +477,96 @@ if command -v weston-simple-egl >/dev/null; then
 
   eval_lua 'hl.config({ plugin = { ambient = { clip_damage = true } } })'
 
+  # The scene gate: on a bare desktop the scene commits every frame, each
+  # commit and each frame takes a look, and nearly all of them reuse the last
+  # walk over the windows and bars.
+  sleep .3
+  read -r walks cached < <(caps_deltas scene_walks scene_cached)
+  check "a still desktop reuses the last walk ($cached looks cached, $walks walked in a second)" [ "$cached" -gt 30 -a "$walks" -le 20 ]
+  read -r fast occluded < <(caps_deltas clip_fast clip_occluded)
+  check "with no opaque window every commit takes the clip fast path ($fast fast, $occluded cut)" [ "$fast" -gt 20 -a "$occluded" = 0 ]
+  # The fast path leaves the scene's own damage exactly as it declared it.
+  extents() {
+    local from to
+    from=$(log_mark)
+    sleep 1
+    to=$(log_mark)
+    log_between "$from" "$to" 'Damage: Surface (extents)' >/dev/null
+    awk -v a="from pid $from" -v b="from pid $to" '
+      substr($0, length($0) - length(a) + 1) == a { on = 1; next }
+      substr($0, length($0) - length(b) + 1) == b { exit }
+      on && /Damage: Surface \(extents\)/ { sub(/.*extents\): /, ""); print }' "$log" | sort -u | tr '\n' ' '
+  }
+  kept=$(extents)
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = false } } })'
+  sleep .3
+  own_damage=$(extents)
+  eval_lua 'hl.config({ plugin = { ambient = { clip_damage = true } } })'
+  check "the fast path keeps the damage the scene declared (${kept:-none})" [ -n "$kept" -a "$kept" = "$own_damage" ]
+  eval_lua 'hl.config({ plugin = { ambient = { scene_gate = false } } })'
+  sleep .3
+  read -r walks cached < <(caps_deltas scene_walks scene_cached)
+  check "scene_gate = false walks on every look ($walks walked, $cached cached)" [ "$walks" -gt 40 -a "$cached" = 0 ]
+  eval_lua 'hl.config({ plugin = { ambient = { scene_gate = true } } })'
+  sleep .3
+  # A window opening is an event: the generation moves and the next look
+  # walks, so the commits leave the fast path as soon as it is opaque.
+  generation=$(caps scene_generation)
+  foot --app-id=gate -e sleep 600 >/dev/null 2>&1 &
+  pids+=($!)
+  wait_windows 1
+  check "a window opening moves the scene generation ($generation -> $(caps scene_generation))" [ "$(caps scene_generation)" -gt "$generation" ]
+  # Floated, made small and moved by IPC with animations off: no event says
+  # so, and the next walk within 100 ms sees it. (Tiled, it would hide all of
+  # what the scene changes, and a scene that gets no frame commits nothing.)
+  dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:gate" })'
+  dispatch 'hl.dsp.window.resize({ window = "class:gate", x = 300, y = 200 })'
+  dispatch 'hl.dsp.window.move({ window = "class:gate", x = 900, y = 480 })'
+  sleep .3
+  read -r fast occluded < <(caps_deltas clip_fast clip_occluded .5)
+  check "an opaque window ends the fast path ($fast fast, $occluded cut)" [ "$fast" = 0 -a "$occluded" -gt 5 ]
+  check "the walk follows a window moved by IPC with no event" \
+    bash -c "hyprctl clients -j | jq -e '.[] | select(.class == \"gate\") | .at == [900, 480]' >/dev/null"
+  check "and the clip with it: only the window's box is cut" \
+    json_is '(.opaque_visible_rects | map(.[2] * .[3]) | add) > 921600 - 300 * 200 and (.opaque_visible_rects | map(.[2] * .[3]) | add) < 921600'
+  dispatch 'hl.dsp.window.close({ window = "class:gate" })'
+  wait_windows 0
+  sleep .3
+  read -r fast occluded < <(caps_deltas clip_fast clip_occluded .5)
+  check "closed, the fast path is back ($fast fast, $occluded cut)" [ "$fast" -gt 5 -a "$occluded" = 0 ]
+
+  # Glass hold. A translucent full-width bar Hyprland blurs live, 100 pixels
+  # tall at 150 from the top, over the top of what the scene changes
+  # (weston-simple-egl damages 319,179 642x362). Held, a commit's damage
+  # starts below the bar, at 250.
+  export BACKGROUND_BAR="100 150"
+  start_layer 10 glass-bar top
+  unset BACKGROUND_BAR
+  sleep .5
+  under='Damage: Surface (extents): xy: 319, 179'
+  below='Damage: Surface (extents): xy: 319, 250'
+  held=$(caps glass_held)
+  n=$(damage_since "$under")
+  check "glass_hold_fps = 0: every commit reaches under the bar ($n a second)" [ "$n" -gt 20 ]
+  check "and nothing is held" [ "$(caps glass_held)" = "$held" ]
+  eval_lua 'hl.config({ plugin = { ambient = { glass_hold_fps = 4 } } })'
+  sleep .5
+  from=$(log_mark)
+  sleep 1
+  to=$(log_mark)
+  n=$(log_between "$from" "$to" "$under")
+  m=$(log_between "$from" "$to" "$below")
+  check "glass_hold_fps = 4: about 4 commits a second reach under the bar ($n)" [ "$n" -ge 2 -a "$n" -le 7 ]
+  check "the others stop at its lower edge ($m)" [ "$m" -gt 15 ]
+  check "caps counts the held commits" [ "$(caps glass_held)" -gt "$((held + 15))" ]
+  released=$(caps glass_released)
+  kill -STOP "$background"
+  sleep .8
+  check "a stopped scene gives the bar the frame it held back" [ "$(caps glass_released)" -gt "$released" ]
+  kill -CONT "$background"
+  eval_lua 'hl.config({ plugin = { ambient = { glass_hold_fps = 0 } } })'
+  stop_layer 10
+  check "Hyprland survives the glass hold" kill -0 "$hyprland"
   # A floating opaque window over the left of the output and past its edges:
   # the commits damage only the strip it leaves on the right.
   foot --app-id=over -e sleep 600 >/dev/null 2>&1 &
@@ -714,6 +861,62 @@ if command -v weston-simple-egl >/dev/null; then
 else
   echo "skip the EGL background: no weston-simple-egl in the image"
 fi
+
+# YUV backgrounds: NV12 dmabufs the way a hardware decoder hands them out,
+# created with create_immed, two buffers in turn. Hyprland 0.57 binds them as
+# GL_TEXTURE_2D; the plugin moves each one to GL_TEXTURE_EXTERNAL_OES once.
+# start_nv12 <fd> <namespace> <layer> <Y> <U> <V> [width height]
+start_nv12() {
+  local fd=$1 i
+  shift
+  mkfifo "$scratch/nv12-$fd"
+  "$scratch/nv12" "$1" "$2" 30 "${@:3}" <"$scratch/nv12-$fd" >"$scratch/nv12-$fd.out" 2>&1 &
+  pids+=($!)
+  eval "exec $fd>\"\$scratch/nv12-$fd\""
+  for i in $(seq 100); do grep -qE '^(committed|failed)' "$scratch/nv12-$fd.out" && break; sleep .1; done
+  sleep .3
+  grep -q '^committed' "$scratch/nv12-$fd.out" || { echo "     nv12 said: $(tr '\n' ' ' <"$scratch/nv12-$fd.out")"; return 1; }
+}
+stop_nv12() {
+  eval "exec $1>&-"
+  rm -f "$scratch/nv12-$1"
+  sleep .3
+}
+rebound=$(caps yuv_rebound) bt709=$(caps yuv_bt709) yuvfailed=$(caps yuv_failed) refreshed=$(caps yuv_refreshed)
+# HD (1280x720 fills the output): BT.709 narrow range red.
+check "an NV12 background commits its frames (create_immed)" start_nv12 11 omarchy-ambient-nv12 bottom 63 102 240
+check "the NV12 background is watched" json_is '.ambient == true'
+check "both of its buffers move to GL_TEXTURE_EXTERNAL_OES, once each ($(caps yuv_rebound) rebound)" \
+  [ "$(($(caps yuv_rebound) - rebound))" = 2 ]
+check "an HD frame is imported again as BT.709 ($(($(caps yuv_bt709) - bt709)) of 2)" [ "$(($(caps yuv_bt709) - bt709))" = 2 ]
+check "no rebind failed" [ "$(caps yuv_failed)" = "$yuvfailed" ]
+# 30 commits from two buffers. On NVIDIA (yuv_reattach=1) each buffer
+# committed again gets its image attached again, so a decoder's pool shows
+# each new frame (NVIDIA samples what the image held when it was attached).
+# Mesa's images are coherent through dma_fence: no GL call per commit.
+if [ "$(caps yuv_reattach)" = 1 ]; then
+  check "each buffer committed again gets its image attached again ($(($(caps yuv_refreshed) - refreshed)) of 28)" \
+    [ "$(($(caps yuv_refreshed) - refreshed))" -ge 20 ]
+else
+  check "Mesa: no image is attached again per commit ($(($(caps yuv_refreshed) - refreshed)))" \
+    [ "$(caps yuv_refreshed)" = "$refreshed" ]
+fi
+check "the HD NV12 background draws BT.709 red" pixel_near 640 360 255 0 0 16
+stop_nv12 11
+check "its ending leaves nothing to watch" json_is '.ambient == false'
+# SD (720x480 at the top left): BT.601 narrow range red, the EGL default.
+rebound=$(caps yuv_rebound) bt709=$(caps yuv_bt709)
+check "an SD NV12 background commits its frames" start_nv12 11 omarchy-ambient-nv12 bottom 81 90 240 720 480
+check "its buffers move to GL_TEXTURE_EXTERNAL_OES too" [ "$(($(caps yuv_rebound) - rebound))" = 2 ]
+check "an SD frame keeps Hyprland's BT.601 image" [ "$(caps yuv_bt709)" = "$bt709" ]
+check "the SD NV12 background draws BT.601 red" pixel_near 200 200 255 0 0 16
+stop_nv12 11
+# Above the windows the same name is no background: left as Hyprland made it.
+rebound=$(caps yuv_rebound)
+check "an NV12 layer on the top layer commits its frames" start_nv12 11 omarchy-ambient-nv12 top 63 102 240
+check "and is not rebound (only backgrounds are)" [ "$(caps yuv_rebound)" = "$rebound" ]
+stop_nv12 11
+check "Hyprland survives NV12 backgrounds" kill -0 "$hyprland"
 
 # Unloading and loading again.
 for round in 1 2 3; do

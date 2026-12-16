@@ -103,9 +103,29 @@ The plugin leaves a commit alone in these cases:
 
 A frame that brings a new buffer but declares no damage gets `opaque_visible_rects` damaged, as Hyprland would damage the whole surface.
 
+With no opaque window anywhere on the output (a bare desktop), `opaque_visible_rects` is the whole output, and a background inside its output keeps the damage it declared exactly as it is: the plugin skips the region intersections altogether (`clip_fast` in `hyprctl ambient caps`).
+
+## YUV backgrounds (NV12 straight from the video decoder)
+
+Hyprland 0.57 imports every dmabuf as `GL_TEXTURE_2D`: the `GL_TEXTURE_EXTERNAL_OES` branch of `CGLTexture` is commented out. A background that hands it NV12, P010, YUYV or any other YUV frame straight from VA-API (`i965`, `iHD`) or V4L2 (`omarchy-m1-video` on Asahi) therefore draws black or garbage. For the backgrounds it recognizes, the plugin fixes that:
+
+- Right after `onCommit` took a commit (before anything draws it), a YUV dmabuf texture still bound to `GL_TEXTURE_2D` gets a new GL texture name bound to the same EGLImage through `GL_TEXTURE_EXTERNAL_OES`, and its type becomes `TEXTURE_EXTERNAL`. OpenGL never lets a name move to another target, so the old name is deleted, once the new one works. Hyprland draws `TEXTURE_EXTERNAL` with its own `ext.frag` shader (`samplerExternalOES`, rounding, tint and discard; no colour management).
+- A texture belongs to its `wl_buffer`, so a decoder cycling through a pool of buffers costs one rebind per buffer, ever.
+- On NVIDIA, each time a background commits one of those buffers again, the image is attached to its texture again (one `glEGLImageTargetTexture2DOES`, no import, no new name): NVIDIA's driver takes what a YUV image holds when it is attached rather than when it is drawn, and would keep showing the buffer's first frame (`yuv_refreshed`). Mesa's dmabuf images are kept coherent by the kernel's `dma_fence`, so on Mesa (Intel, AMD, nouveau) the plugin makes no GL call per commit. `yuv_reattach` overrides the choice made from `GL_VENDOR` (`-1` auto, `0` never, `1` always); `hyprctl ambient caps` reports the outcome as `yuv_reattach=0|1`.
+- Frames from 720p up are imported again with `EGL_ITU_REC709_EXT` and `EGL_YUV_NARROW_RANGE_EXT`, since EGL decodes BT.601 by default. The new EGLImage replaces `CGLTexture::m_eglImage` only once the new name is bound to it; the old image is destroyed right then, and `~CGLTexture` destroys the new one. When the driver refuses the hint, the texture keeps Hyprland's image.
+- `hyprctl ambient caps` says `nv12_ext=1` once the renderer has `GL_OES_EGL_image_external_essl3`, `glEGLImageTargetTexture2DOES` and a working `ext.frag`, and counts the rebinds (`yuv_rebound`, `yuv_bt709`, `yuv_failed`, `yuv_refreshed`).
+
+Hyprland advertises no YUV format in `zwp_linux_dmabuf_v1`, and its `create` request rejects a format that is not advertised. A client creates its YUV buffers with `create_immed`, which Hyprland accepts (`yuv_import=create_immed`). Everything runs on Hyprland's signals and member access, the same on x86_64 and aarch64.
+
+## Glass hold
+
+A bar on the top layer that Hyprland blurs live (a `blur` layer rule without `xray`) redraws its blur wherever the background's damage reaches under it, on every frame of the scene. `glass_hold_fps` leaves the bar's own box (not the halo Hyprland's blur grows around damage) out of the background's damage except that many times a second. When the scene stops on a held frame, the plugin damages the bar's box once, so the glass catches up. A release that ends a hold damages the whole box as well: a background that damages only what changed (SVG, web) may not touch the parts held commits changed.
+
+It is off by default (`0`). It changes what you see: between two releases, the blurred image behind the bar stands still while the scene moves around it, which reads as frosted glass over a slower picture. It only applies to bars, layers that run edge to edge along one side of the output; docks, popups and full-output launchers are never held. Try `glass_hold_fps = 8` with a solid-tinted bar.
+
 ## Cost
 
-Before each frame on an output with an Ambient background, and on each frame the background commits, the plugin walks the windows and bars and collects their boxes. The rectangle work only runs when those boxes changed since the last look. A commit and the frame that follows it share one result, and so does a desktop where nothing moves. While the pointer moves, it hit-tests the cached window boxes in O(1) without rebuilding regions. The 1 Hz liveness timer arms only while at least one watched output is `visible` (zero idle wakeups when `covered`, `off`, or `locked`), and the blur catch-up timer disarms whenever no output owes a frame. Outputs without an Ambient background cost nothing.
+Before each frame on an output with an Ambient background, and on each frame the background commits, the plugin takes a look at the windows and bars. A look walks them and collects their boxes only when the scene may have changed: after a Hyprland event that can move a window, bar or workspace (window, layer, workspace, monitor and config events, and the input that runs a keybind or starts a drag), while a geometry or fade animation is in flight or a window is dragged, when the output or a setting the walk reads changed, and at most 100 ms after the last walk for what no event announces. Otherwise it reuses the last walk. Cosmetic animations (border angles and colours, shadows, dimming) keep nothing walking. `hyprctl ambient` always walks. The rectangle work only runs when those boxes changed since the last walk. While the pointer moves, it hit-tests the cached window boxes in O(1) without rebuilding regions. Hyprland's blur reach is asked once per output scale, blur size and passes, and again at least once a second. The 1 Hz liveness timer arms only while at least one watched output is `visible` (zero idle wakeups when `covered`, `off`, or `locked`), and the blur and glass catch-up timers disarm whenever no output owes a frame. Outputs without an Ambient background cost nothing. A commit whose damage a reused walk would cut to nothing is clipped again by a fresh walk: a window moved without an event could otherwise leave the scene with no frame drawn, no frame callback, and no further commit. `scene_gate = false` walks on every look, the way earlier versions did; `scene_walks`, `scene_cached` and `scene_rechecked` in `hyprctl ambient caps` count the three kinds; `scene_revalidated` counts the walks among `scene_walks` that only the 100 ms catch-all asked for, so `scene_walks - scene_revalidated` is the walks a change asked for.
 
 ## Settings
 
@@ -117,8 +137,13 @@ hl.config({ plugin = { ambient = {
   blur_fps = 15,        -- most times a second a background may make Hyprland recompute the blur (0-240; 0: every frame)
   blur_fps_rest = 3,    -- lower blur_fps cap while the pointer rests over an application window (0-240; 0: use blur_fps)
   occlude_opacity = 95, -- minimum window opacity percent treated as solid behind it (100: strictly opaque surfaces only)
+  glass_hold_fps = 0,   -- times a second a live-blurred bar gets the background's damage (0-240; 0: every frame, off)
+  scene_gate = true,    -- reuse the last walk over windows and bars until something moves (false: walk on every look)
+  yuv_reattach = -1,    -- attach a YUV background's image again on each commit (-1: NVIDIA only, 0: never, 1: always)
 } } })
 ```
+
+Hyprland 0.57 answers `hyprctl keyword` with "unknown request"; the plugin answers it for its own values, so `hyprctl keyword plugin:ambient:glass_hold_fps 5` takes effect at once and lasts until the next config reload. `hyprctl eval 'hl.config({ plugin = { ambient = { glass_hold_fps = 5 } } })'` works too.
 
 `see_through` keeps translucent windows from counting toward `state`, `visible`, `visible_rects` or `opaque_visible_rects`. With `see_through = false`, `occlude_opacity = 95` lets visually solid apps (such as Chromium without a Wayland opaque region, or Omarchy's default 96–98.5 % terminals) hide the background behind them while keeping glassy windows live; set `100` for strictly opaque Wayland surfaces only.
 
