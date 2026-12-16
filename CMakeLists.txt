@@ -18,6 +18,7 @@ set_target_properties(ambient PROPERTIES PREFIX "")
 # Hyprland exposes inline globals through its headers, so whole-library hidden
 # visibility breaks the host API. -fno-gnu-unique lets the library unload.
 target_compile_options(ambient PRIVATE -fno-gnu-unique -Wall -Wextra)
+target_link_options(ambient PRIVATE -Wl,--as-needed)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(deps REQUIRED IMPORTED_TARGET
