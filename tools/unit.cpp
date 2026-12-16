@@ -814,6 +814,95 @@ int main() {
     check("a layer with no size yet is never clipped", !omarchyAmbientCommitKeepsSize({0, 0}, {0, 0}) && !omarchyAmbientCommitKeepsSize(logical, {1440, 0}));
   }
 
+  // HDR colour management of YUV backgrounds: the RGB copy.
+  {
+    using M = eOmarchyAmbientYUVCMMode;
+    const SOmarchyAmbientCMOutput sdr{.known = true, .inHDR = false, .noShaderCM = true, .cmEnabled = true};
+    const SOmarchyAmbientCMOutput hdr{.known = true, .inHDR = true, .noShaderCM = false, .cmEnabled = true};
+    const SOmarchyAmbientCMOutput wide{.known = true, .inHDR = false, .noShaderCM = false, .cmEnabled = true};
+    const SOmarchyAmbientCMOutput hdrNoShader{.known = true, .inHDR = true, .noShaderCM = true, .cmEnabled = true};
+    const SOmarchyAmbientCMOutput cmOff{.known = true, .inHDR = true, .noShaderCM = false, .cmEnabled = false};
+    const SOmarchyAmbientCMOutput none{};
+    check("auto: an SDR output keeps the zero-copy path", !omarchyAmbientWantCMBlit(M::AUTO, sdr));
+    check("auto: an HDR output gets the copy", omarchyAmbientWantCMBlit(M::AUTO, hdr));
+    check("auto: a wide gamut output (CM shader runs) gets the copy", omarchyAmbientWantCMBlit(M::AUTO, wide));
+    check("auto: HDR counts even when the output says no shader CM", omarchyAmbientWantCMBlit(M::AUTO, hdrNoShader));
+    check("auto: render:cm_enabled off means no copy", !omarchyAmbientWantCMBlit(M::AUTO, cmOff));
+    check("auto: a layer with no output gets no copy", !omarchyAmbientWantCMBlit(M::AUTO, none));
+    check("on: every output gets the copy, SDR and none alike", omarchyAmbientWantCMBlit(M::ON, sdr) && omarchyAmbientWantCMBlit(M::ON, none));
+    check("off: no output gets it, HDR included", !omarchyAmbientWantCMBlit(M::OFF, hdr) && !omarchyAmbientWantCMBlit(M::OFF, wide));
+
+    check("mode names", omarchyAmbientYUVCMModeName(M::AUTO) == "auto" && omarchyAmbientYUVCMModeName(M::ON) == "on" && omarchyAmbientYUVCMModeName(M::OFF) == "off");
+    check("mode words", omarchyAmbientParseYUVCMMode("auto") == M::AUTO && omarchyAmbientParseYUVCMMode("on") == M::ON && omarchyAmbientParseYUVCMMode("1") == M::ON &&
+                            omarchyAmbientParseYUVCMMode("off") == M::OFF && omarchyAmbientParseYUVCMMode("false") == M::OFF);
+    check("a typo is no mode", !omarchyAmbientParseYUVCMMode("of") && !omarchyAmbientParseYUVCMMode("") && !omarchyAmbientParseYUVCMMode("AUTO"));
+
+    const auto query = omarchyAmbientParseYUVCM("ambient yuv_cm");
+    check("ambient yuv_cm alone asks for the mode", query && query->query);
+    const auto queryBlank = omarchyAmbientParseYUVCM("ambient yuv_cm  \n");
+    check("and so with trailing blanks", queryBlank && queryBlank->query);
+    const auto on = omarchyAmbientParseYUVCM("ambient yuv_cm on");
+    check("ambient yuv_cm on sets on", on && !on->query && on->mode == M::ON);
+    const auto offTab = omarchyAmbientParseYUVCM("ambient yuv_cm\toff\n");
+    check("ambient yuv_cm<TAB>off sets off", offTab && !offTab->query && offTab->mode == M::OFF);
+    const auto autoMode = omarchyAmbientParseYUVCM("ambient yuv_cm auto");
+    check("ambient yuv_cm auto sets auto", autoMode && !autoMode->query && autoMode->mode == M::AUTO);
+    check("a bad word is refused", !omarchyAmbientParseYUVCM("ambient yuv_cm maybe"));
+    check("two words are refused", !omarchyAmbientParseYUVCM("ambient yuv_cm on off"));
+    check("ambient yuv_cmx is not the command", !omarchyAmbientIsYUVCMCommand("ambient yuv_cmx on") && !omarchyAmbientParseYUVCM("ambient yuv_cmx"));
+    check("the yuv command's own words are not yuv_cm",
+          !omarchyAmbientIsYUVCMCommand("ambient yuv") && !omarchyAmbientIsYUVCMCommand("ambient yuv * bt709") && omarchyAmbientIsYUVCMCommand("ambient yuv_cm"));
+    check("and yuv_cm is no yuv override (it shares the prefix)", !omarchyAmbientParseYUV("ambient yuv_cm on"));
+
+    using F = eOmarchyAmbientCMFormat;
+    check("RGB10_A2 first", omarchyAmbientPickCMFormat(true, true) == F::RGB10A2 && omarchyAmbientPickCMFormat(true, false) == F::RGB10A2);
+    check("RGBA8 when RGB10_A2 makes no complete framebuffer", omarchyAmbientPickCMFormat(false, true) == F::RGBA8);
+    check("none when neither does", omarchyAmbientPickCMFormat(false, false) == F::NONE);
+    check("format names", omarchyAmbientCMFormatName(F::RGB10A2) == "rgb10a2" && omarchyAmbientCMFormatName(F::RGBA8) == "rgba8" && omarchyAmbientCMFormatName(F::NONE) == "none");
+    check("RGB10_A2 is XBGR2101010, RGBA8 is ABGR8888",
+          omarchyAmbientCMDrmFormat(F::RGB10A2) == DRM_FORMAT_XBGR2101010 && omarchyAmbientCMDrmFormat(F::RGBA8) == DRM_FORMAT_ABGR8888 &&
+              omarchyAmbientCMDrmFormat(F::NONE) == DRM_FORMAT_INVALID);
+    check("the copy's formats are no YUV (never taken for a frame again)",
+          !omarchyAmbientFormatYUV(omarchyAmbientCMDrmFormat(F::RGB10A2)) && !omarchyAmbientFormatYUV(omarchyAmbientCMDrmFormat(F::RGBA8)));
+    check("hdr_yuv_cm caps text", omarchyAmbientProbeText(std::nullopt) == "unknown" && omarchyAmbientProbeText(true) == "1" && omarchyAmbientProbeText(false) == "0");
+
+    using S = eOmarchyAmbientCMStep;
+    const SOmarchyAmbientCMFrame base{.want = true, .external = true, .capable = true, .newBuffer = true};
+    check("a new frame on a CM output is blitted", omarchyAmbientCMStepFor(base) == S::BLIT);
+    auto f = base;
+    f.want = false;
+    f.showingCopy = true;
+    check("not wanted (SDR, off): the copy is given back", omarchyAmbientCMStepFor(f) == S::RELEASE);
+    f = base;
+    f.external = false;
+    check("a frame not on the external target: no copy", omarchyAmbientCMStepFor(f) == S::RELEASE);
+    f = base;
+    f.capable = false;
+    check("no shader or framebuffer here: no copy", omarchyAmbientCMStepFor(f) == S::RELEASE);
+    f = base;
+    f.failedSource = true;
+    check("a source a blit failed on: no copy, never again", omarchyAmbientCMStepFor(f) == S::RELEASE);
+    f = base;
+    f.newBuffer = false;
+    f.showingCopy = true;
+    check("a commit with no buffer keeps the copy", omarchyAmbientCMStepFor(f) == S::KEEP);
+    f.force = true;
+    check("unless forced (yuv or yuv_cm changed)", omarchyAmbientCMStepFor(f) == S::BLIT);
+    f = base;
+    f.newBuffer = false;
+    f.showingCopy = false;
+    check("first look after a map (surface draws the external texture) blits", omarchyAmbientCMStepFor(f) == S::BLIT);
+    f = base;
+    f.hidden = true;
+    check("a hidden frame is skipped", omarchyAmbientCMStepFor(f) == S::SKIP);
+    f.force = true;
+    check("a stale copy that shows again is blitted, hidden flag or not", omarchyAmbientCMStepFor(f) == S::BLIT);
+    f = base;
+    f.hidden = true;
+    f.want = false;
+    check("hidden on SDR still releases (no copy owed)", omarchyAmbientCMStepFor(f) == S::RELEASE);
+  }
+
   if (failures)
     std::printf("%d unit checks failed\n", failures);
   return failures ? 1 : 0;

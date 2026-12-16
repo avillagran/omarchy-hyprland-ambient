@@ -30,7 +30,14 @@
 //                          committed by a background is drawn through
 //                          GL_TEXTURE_EXTERNAL_OES (see below), the scene
 //                          gate's and the clip's counters, glass_hold_fps,
-//                          yuv_reattach
+//                          yuv_reattach, and the HDR copy's: hdr_yuv_cm
+//                          (1, 0 or unknown before the probe), yuv_cm,
+//                          yuv_cm_format (rgb10a2, rgba8 or none),
+//                          yuv_cm_blits, yuv_cm_failed
+//   hyprctl ambient yuv_cm [auto|on|off]
+//                          whether YUV frames are copied to RGB for
+//                          Hyprland's colour management (see below); no
+//                          word prints the mode
 //   hyprctl keyword plugin:ambient:<name> <value>
 //                          sets one of the plugin's values until the next
 //                          config reload (Hyprland 0.57 itself answers
@@ -71,6 +78,13 @@
 // YUV formats, so a client creates such buffers with create_immed. Nothing of
 // it is x86 specific: it runs on signal listeners and member access, the same
 // on aarch64 (Asahi) as on x86_64.
+//
+// ext.frag has no colour management, so on an HDR or wide gamut output a YUV
+// background would skip Hyprland's CM shader. There (yuv_cm auto, the
+// default: wherever Hyprland's CM shader runs for sRGB content) each new
+// frame is blitted 1:1 into an RGB10_A2 texture of the surface's own and the
+// surface draws that instead, converted by Hyprland like any sRGB surface.
+// SDR outputs keep drawing the external texture with no copy.
 //
 // glass_hold_fps (off by default) leaves what a layer above the windows blurs
 // live (a bar, a dock, a full-output picker) out of the background's damage
@@ -250,6 +264,21 @@ struct SOmarchyAmbientBlurState {
   uint64_t reachVersion = 0;
 };
 
+// A background's RGB copy of its YUV frames, for outputs where Hyprland's
+// colour management shader runs (hyprctl ambient yuv_cm, logic.hpp). One per
+// surface, not per buffer: a decoder's pool of buffers shares it. The texture
+// is Hyprland's own CGLTexture (never a subclass), so whoever drops the last
+// reference destroys it with Hyprland's code; the framebuffer is the
+// plugin's. Released when the layer unmaps or goes away and on unload, with
+// the surface handed back its buffer's texture first.
+struct SOmarchyAmbientCMCopy {
+  SP<Render::GL::CGLTexture> tex;
+  GLuint fbo = 0;
+  eOmarchyAmbientCMFormat format = eOmarchyAmbientCMFormat::NONE;
+  WP<Render::ITexture> failed; // the source a blit failed on, never tried again
+  bool stale = false;          // a frame was skipped while hidden: blit once it shows
+};
+
 // The two listeners around Hyprland's handling of one Ambient layer commit.
 struct SOmarchyAmbientLayerHook {
   PHLLSREF layer;
@@ -257,6 +286,7 @@ struct SOmarchyAmbientLayerHook {
   CHyprSignalListener before, after;
   bool primed = false; // the first commit after a map runs untouched
   OmarchyAmbientClock::time_point mappedAt{}; // glass_hold_fps holds nothing for a second after
+  SOmarchyAmbientCMCopy cm;
 };
 
 // A commit of any other layer that may move it, reshape it or change what it
@@ -315,6 +345,7 @@ struct SOmarchyAmbientStats {
   uint64_t clipFast = 0, clipOccluded = 0, clipRebuilt = 0;
   uint64_t glassHeld = 0, glassReleased = 0;
   uint64_t yuvRebound = 0, yuvBt709 = 0, yuvBt601 = 0, yuvBt2020 = 0, yuvFullRange = 0, yuvFailed = 0, yuvRefreshed = 0, yuvRehinted = 0;
+  uint64_t yuvCmBlits = 0, yuvCmFailed = 0, yuvCmSkipped = 0;
 };
 
 // The hint an external texture's image was imported with, and the override
@@ -386,6 +417,19 @@ struct SOmarchyAmbientGlobal {
   std::map<std::string, SOmarchyAmbientYUVOverride, std::less<>> yuvOverrides;
   uint64_t yuvEpoch = 0;
   std::vector<SOmarchyAmbientYUVTexture> yuvTextures;
+  // hyprctl ambient yuv_cm: the RGB copy for colour managed outputs. The
+  // shader, the empty vertex array and the copy's storage are asked for once,
+  // the first time a YUV frame meets such an output or caps asks.
+  eOmarchyAmbientYUVCMMode yuvCmMode = eOmarchyAmbientYUVCMMode::AUTO;
+  eOmarchyAmbientProbe cmProbe = eOmarchyAmbientProbe::UNKNOWN;
+  std::string cmReason = "unprobed";
+  eOmarchyAmbientCMFormat cmFormat = eOmarchyAmbientCMFormat::NONE;
+  GLuint cmProgram = 0, cmVao = 0;
+  // render:cm_enabled, bound by the type Hyprland keeps it as (made only
+  // then: an unbound CConfigValue sits in Hyprland's registry unnamed).
+  bool cmEnabledBound = false;
+  UP<CConfigValue<Config::BOOL>> cmEnabledBool;
+  UP<CConfigValue<Config::INTEGER>> cmEnabledInt;
   SOmarchyAmbientStats stats;
 };
 
@@ -1367,6 +1411,373 @@ static void omarchyAmbientRehintYUV(const PHLLS &layer, const SP<CWLSurfaceResou
   omarchyAmbientCountYUVHint(wanted);
 }
 
+// ---------------------------------------------------------------------------
+// The RGB copy of a YUV background for colour managed outputs (logic.hpp).
+//
+// ext.frag, the shader Hyprland draws an external texture with, has no colour
+// management. Where Hyprland's CM shader runs (an HDR or wide gamut output),
+// each new YUV frame is drawn 1:1 into an RGB texture of the background's own
+// with a shader of the plugin's (the driver's YUV->RGB through
+// samplerExternalOES, alpha 1), and the surface's current texture becomes
+// that copy: an opaque RGBX texture with no image description, which
+// Hyprland takes for sRGB and converts with SH_FEAT_CM like any other
+// surface. The buffer keeps its own external texture; every look at a frame
+// starts from the buffer's texture, never the surface's, which may be the
+// copy. The blit touches no GL state of Hyprland's that it does not put back.
+
+static constexpr const char *OMARCHY_AMBIENT_CM_VERT = R"(#version 300 es
+out vec2 v_uv;
+void main() {
+  // One triangle over the whole target: (-1,-1), (3,-1), (-1,3).
+  vec2 p = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
+  v_uv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+)";
+
+static constexpr const char *OMARCHY_AMBIENT_CM_FRAG = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform samplerExternalOES u_tex;
+in vec2 v_uv;
+layout(location = 0) out vec4 o_color;
+void main() {
+  o_color = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}
+)";
+
+// Everything of the context's state the blit or the copy's allocation
+// changes, read before and put back after.
+struct SOmarchyAmbientGLState {
+  GLint drawFb = 0, readFb = 0, program = 0, activeTexture = GL_TEXTURE0, external0 = 0, texture2D0 = 0, vao = 0, sampler0 = 0;
+  std::array<GLint, 4> viewport{};
+  std::array<GLboolean, 4> colorMask{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+  GLboolean scissor = GL_FALSE, blend = GL_FALSE, stencil = GL_FALSE, depth = GL_FALSE, cull = GL_FALSE;
+
+  void save() {
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+    glGetIntegerv(GL_VIEWPORT, viewport.data());
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_EXTERNAL_OES, &external0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture2D0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler0);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetBooleanv(GL_COLOR_WRITEMASK, colorMask.data());
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    blend = glIsEnabled(GL_BLEND);
+    stencil = glIsEnabled(GL_STENCIL_TEST);
+    depth = glIsEnabled(GL_DEPTH_TEST);
+    cull = glIsEnabled(GL_CULL_FACE);
+  }
+
+  void restore() const {
+    const auto enable = [](GLenum cap, GLboolean on) { on ? glEnable(cap) : glDisable(cap); };
+    enable(GL_SCISSOR_TEST, scissor);
+    enable(GL_BLEND, blend);
+    enable(GL_STENCIL_TEST, stencil);
+    enable(GL_DEPTH_TEST, depth);
+    enable(GL_CULL_FACE, cull);
+    glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+    glBindVertexArray(GLuint(vao));
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, GLuint(sampler0));
+    glBindTexture(GL_TEXTURE_2D, GLuint(texture2D0));
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, GLuint(external0));
+    glActiveTexture(GLenum(activeTexture));
+    glUseProgram(GLuint(program));
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(drawFb));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(readFb));
+  }
+};
+
+static GLuint omarchyAmbientCMCompile(GLenum type, const char *source) {
+  const GLuint shader = glCreateShader(type);
+  if (!shader)
+    return 0;
+  glShaderSource(shader, 1, &source, nullptr);
+  glCompileShader(shader);
+  GLint ok = GL_FALSE;
+  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+  if (ok != GL_TRUE) {
+    glDeleteShader(shader);
+    return 0;
+  }
+  return shader;
+}
+
+// Storage for a copy of this size in this format, bound to a framebuffer of
+// its own and checked complete. The caller saved the GL state.
+static bool omarchyAmbientCMStorage(GLuint texture, GLuint fbo, eOmarchyAmbientCMFormat format, GLsizei width, GLsizei height) {
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  if (format == eOmarchyAmbientCMFormat::RGB10A2)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, width, height, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, nullptr);
+  else
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+  return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+// Does the copy work here: the external target (omarchyAmbientExternalCapable),
+// the blit's shader, and a framebuffer of RGB10_A2 or else RGBA8? Asked once,
+// the first time it matters, like the external probe. Leaves the program and
+// the empty vertex array the blit draws with.
+static bool omarchyAmbientCMCapable() {
+  auto &g = *g_pOmarchyAmbient;
+  if (g.cmProbe != eOmarchyAmbientProbe::UNKNOWN)
+    return g.cmProbe == eOmarchyAmbientProbe::YES;
+  if (!omarchyAmbientExternalCapable()) {
+    // Unknown until the external probe itself has an answer.
+    if (g.external == eOmarchyAmbientProbe::NO) {
+      g.cmProbe = eOmarchyAmbientProbe::NO;
+      g.cmReason = "no-external";
+    }
+    return false;
+  }
+  const auto &gl = Render::GL::g_pHyprOpenGL;
+  gl->makeEGLCurrent();
+  const auto no = [&](const char *reason) {
+    g.cmProbe = eOmarchyAmbientProbe::NO;
+    g.cmReason = reason;
+    return false;
+  };
+  SOmarchyAmbientGLState saved;
+  saved.save();
+  const GLuint vert = omarchyAmbientCMCompile(GL_VERTEX_SHADER, OMARCHY_AMBIENT_CM_VERT);
+  const GLuint frag = omarchyAmbientCMCompile(GL_FRAGMENT_SHADER, OMARCHY_AMBIENT_CM_FRAG);
+  GLuint program = 0;
+  if (vert && frag) {
+    program = glCreateProgram();
+    glAttachShader(program, vert);
+    glAttachShader(program, frag);
+    glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (linked != GL_TRUE) {
+      glDeleteProgram(program);
+      program = 0;
+    }
+  }
+  if (vert)
+    glDeleteShader(vert);
+  if (frag)
+    glDeleteShader(frag);
+  if (!program) {
+    saved.restore();
+    return no("shader");
+  }
+  glUseProgram(program);
+  glUniform1i(glGetUniformLocation(program, "u_tex"), 0);
+
+  // The storage: a small framebuffer of each format, RGB10_A2 first.
+  GLuint texture = 0, fbo = 0;
+  glGenTextures(1, &texture);
+  glGenFramebuffers(1, &fbo);
+  const bool rgb10 = texture && fbo && omarchyAmbientCMStorage(texture, fbo, eOmarchyAmbientCMFormat::RGB10A2, 16, 16);
+  const bool rgba8 = !rgb10 && texture && fbo && omarchyAmbientCMStorage(texture, fbo, eOmarchyAmbientCMFormat::RGBA8, 16, 16);
+  GLuint vao = 0;
+  glGenVertexArrays(1, &vao);
+  saved.restore();
+  if (fbo)
+    glDeleteFramebuffers(1, &fbo);
+  if (texture)
+    glDeleteTextures(1, &texture);
+  const auto format = omarchyAmbientPickCMFormat(rgb10, rgba8);
+  if (format == eOmarchyAmbientCMFormat::NONE || !vao) {
+    glDeleteProgram(program);
+    if (vao)
+      glDeleteVertexArrays(1, &vao);
+    return no(vao ? "framebuffer" : "vertex-array");
+  }
+  g.cmProgram = program;
+  g.cmVao = vao;
+  g.cmFormat = format;
+  g.cmProbe = eOmarchyAmbientProbe::YES;
+  g.cmReason = "ok";
+  return true;
+}
+
+// render:cm_enabled, read the way Hyprland stores it; on (its default) when
+// it cannot be read.
+static bool omarchyAmbientCMEnabled() {
+  auto &g = *g_pOmarchyAmbient;
+  if (!g.cmEnabledBound) {
+    g.cmEnabledBound = true;
+    const std::string name = "render:cm_enabled";
+    const auto type = local__configValueTypeIdx(name);
+    if (type == std::type_index(typeid(Config::BOOL)))
+      g.cmEnabledBool = makeUnique<CConfigValue<Config::BOOL>>(name);
+    else if (type == std::type_index(typeid(Config::INTEGER)))
+      g.cmEnabledInt = makeUnique<CConfigValue<Config::INTEGER>>(name);
+  }
+  if (g.cmEnabledBool && g.cmEnabledBool->good())
+    return **g.cmEnabledBool;
+  if (g.cmEnabledInt && g.cmEnabledInt->good())
+    return **g.cmEnabledInt != 0;
+  return true;
+}
+
+static SOmarchyAmbientLayerHook *omarchyAmbientHookOf(const PHLLS &layer) {
+  for (auto &hook : g_pOmarchyAmbient->layerHooks) {
+    if (hook.layer == layer)
+      return &hook;
+  }
+  return nullptr;
+}
+
+static bool omarchyAmbientAnyCMCopy() {
+  return std::ranges::any_of(g_pOmarchyAmbient->layerHooks, [](const auto &hook) { return hook.cm.tex != nullptr; });
+}
+
+// The copy given back: the surface draws its buffer's own texture again if
+// it drew the copy, and the texture and framebuffer go. Safe to call with
+// no copy, and with the surface gone.
+static void omarchyAmbientCMRelease(SOmarchyAmbientLayerHook &hook) {
+  auto &cm = hook.cm;
+  cm.stale = false;
+  if (!cm.tex && !cm.fbo)
+    return;
+  const auto resource = hook.resource.lock();
+  const auto surface = resource ? resource->m_surface.lock() : nullptr;
+  if (surface && cm.tex && surface->m_current.texture == cm.tex) {
+    const auto &buffer = surface->m_current.buffer;
+    surface->m_current.texture = buffer ? buffer->m_texture : nullptr;
+  }
+  if (Render::GL::g_pHyprOpenGL)
+    Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+  if (cm.fbo)
+    glDeleteFramebuffers(1, &cm.fbo);
+  cm.fbo = 0;
+  cm.format = eOmarchyAmbientCMFormat::NONE;
+  // ~CGLTexture deletes the name, unless the surface still holds it (then
+  // Hyprland drops it with its own code later).
+  cm.tex.reset();
+}
+
+// The copy sized for the frame, in the probed format: a CGLTexture of
+// Hyprland's own make, storage and framebuffer of the plugin's. False when
+// the framebuffer is not complete; the copy is then gone.
+static bool omarchyAmbientCMAllocate(SOmarchyAmbientLayerHook &hook, const SP<Render::ITexture> &src) {
+  auto &g = *g_pOmarchyAmbient;
+  auto &cm = hook.cm;
+  if (cm.tex && cm.fbo && cm.format == g.cmFormat && cm.tex->m_size == src->m_size)
+    return true;
+  omarchyAmbientCMRelease(hook);
+  const auto drmFormat = omarchyAmbientCMDrmFormat(g.cmFormat);
+  auto tex = makeShared<Render::GL::CGLTexture>(true);
+  tex->allocate(src->m_size, drmFormat); // glGenTextures and a bind, no storage
+  if (!tex->m_texID)
+    return false;
+  GLuint fbo = 0;
+  glGenFramebuffers(1, &fbo);
+  if (!fbo || !omarchyAmbientCMStorage(tex->m_texID, fbo, g.cmFormat, GLsizei(src->m_size.x), GLsizei(src->m_size.y))) {
+    if (fbo)
+      glDeleteFramebuffers(1, &fbo);
+    return false;
+  }
+  tex->m_size = src->m_size;
+  tex->m_drmFormat = drmFormat;
+  tex->m_type = Render::TEXTURE_RGBX;
+  tex->m_opaque = true;
+  // No image description: sRGB, which Hyprland's CM shader takes to the
+  // output's own.
+  cm.tex = std::move(tex);
+  cm.fbo = fbo;
+  cm.format = g.cmFormat;
+  return true;
+}
+
+// One frame of the external texture drawn into the copy, 1:1.
+static bool omarchyAmbientCMBlit(SOmarchyAmbientLayerHook &hook, const SP<Render::ITexture> &src) {
+  auto &g = *g_pOmarchyAmbient;
+  if (src->m_size.x < 1 || src->m_size.y < 1 || !src->m_texID)
+    return false;
+  Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+  SOmarchyAmbientGLState saved;
+  saved.save();
+  const bool ok = omarchyAmbientCMAllocate(hook, src);
+  if (ok) {
+    auto &cm = hook.cm;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cm.fbo);
+    glViewport(0, 0, GLsizei(src->m_size.x), GLsizei(src->m_size.y));
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(g.cmProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, 0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, src->m_texID);
+    glBindVertexArray(g.cmVao);
+    // Every pixel is written: what the copy held before need not be kept.
+    const GLenum attachment = GL_COLOR_ATTACHMENT0;
+    glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    cm.tex->m_transform = src->m_transform;
+  }
+  saved.restore();
+  if (ok)
+    glFlush();
+  return ok;
+}
+
+// What the background's frame is drawn through on its output: the external
+// texture as it is (SDR, the zero-copy path) or the RGB copy (colour
+// managed outputs). `hidden`: the commit's clip left nothing of the
+// background, so no blit is made now; one is owed (stale) and made before
+// the output's next frame that shows it. `force`: blit even though the copy
+// already shows this buffer (the hint or the mode changed, a stale copy).
+static void omarchyAmbientCMFrame(const PHLLS &layer, const SP<CWLSurfaceResource> &surface, const SP<Render::ITexture> &tex, bool hidden, bool force) {
+  auto &g = *g_pOmarchyAmbient;
+  auto *hook = omarchyAmbientHookOf(layer);
+  if (!hook)
+    return;
+  auto &cm = hook->cm;
+  const auto monitor = layer->m_monitor.lock();
+  SOmarchyAmbientCMOutput output;
+  // The mode decides first: off and on need nothing of the output.
+  if (g.yuvCmMode == eOmarchyAmbientYUVCMMode::AUTO && monitor)
+    output = {.known = true, .inHDR = monitor->inHDR(), .noShaderCM = monitor->doesNoShaderCM(), .cmEnabled = omarchyAmbientCMEnabled()};
+  const bool want = omarchyAmbientWantCMBlit(g.yuvCmMode, output);
+  const bool external = tex->m_type == Render::TEXTURE_EXTERNAL;
+  const SOmarchyAmbientCMFrame frame{.want = want,
+                                     .external = external,
+                                     .capable = want && external && omarchyAmbientCMCapable(),
+                                     .failedSource = !cm.failed.expired() && cm.failed.lock() == tex,
+                                     .showingCopy = cm.tex && surface->m_current.texture == cm.tex,
+                                     .newBuffer = surface->m_current.updated.bits.buffer,
+                                     .hidden = hidden,
+                                     .force = force || cm.stale};
+  switch (omarchyAmbientCMStepFor(frame)) {
+  case eOmarchyAmbientCMStep::RELEASE: omarchyAmbientCMRelease(*hook); return;
+  case eOmarchyAmbientCMStep::KEEP: return;
+  case eOmarchyAmbientCMStep::SKIP:
+    cm.stale = true;
+    g.stats.yuvCmSkipped++;
+    return;
+  case eOmarchyAmbientCMStep::BLIT: break;
+  }
+  if (!omarchyAmbientCMBlit(*hook, tex)) {
+    cm.failed = tex;
+    g.stats.yuvCmFailed++;
+    omarchyAmbientCMRelease(*hook);
+    return;
+  }
+  cm.stale = false;
+  surface->m_current.texture = cm.tex;
+  g.stats.yuvCmBlits++;
+}
+
 // The background's current texture, if it is a YUV dmabuf Hyprland bound to
 // GL_TEXTURE_2D, moves to GL_TEXTURE_EXTERNAL_OES. Runs right after Hyprland
 // took a commit (the texture is the one of the buffer just committed, and
@@ -1382,18 +1793,12 @@ static void omarchyAmbientRehintYUV(const PHLLS &layer, const SP<CWLSurfaceResou
 // the new one. When the import or the bind fails the texture keeps Hyprland's
 // image and the driver's own matrix, and when nothing binds, it stays as it
 // was.
-static void omarchyAmbientUnlockYUV(const PHLLS &layer) {
+//
+// The frame is the buffer's texture, never the surface's: on a colour managed
+// output the surface draws the RGB copy (omarchyAmbientCMFrame), which is
+// decided last, once the buffer's texture is external.
+static void omarchyAmbientExternalYUV(const PHLLS &layer, const SP<CWLSurfaceResource> &surface, const SP<Render::ITexture> &tex) {
   auto &g = *g_pOmarchyAmbient;
-  if (!omarchyAmbientBackground(layer))
-    return;
-  const auto resource = layer->m_layerSurface.lock();
-  const auto surface = resource ? resource->m_surface.lock() : nullptr;
-  if (!surface)
-    return;
-  const auto tex = surface->m_current.texture;
-  // Cheap tests first: every frame of an RGB background ends at one of them.
-  if (!tex || !omarchyAmbientFormatYUV(tex->m_drmFormat))
-    return;
   if (tex->m_type == Render::TEXTURE_EXTERNAL) {
     if (g.yuvEpoch != 0)
       omarchyAmbientRehintYUV(layer, surface, tex);
@@ -1455,6 +1860,31 @@ static void omarchyAmbientUnlockYUV(const PHLLS &layer) {
   g.stats.yuvRebound++;
 }
 
+// Runs right after Hyprland took a commit of a background, when it is first
+// hooked, and when hyprctl ambient yuv or yuv_cm changed something (force).
+// `hidden`: the commit's clip left nothing of the background showing.
+static void omarchyAmbientUnlockYUV(const PHLLS &layer, bool hidden = false, bool force = false) {
+  if (!omarchyAmbientBackground(layer))
+    return;
+  const auto resource = layer->m_layerSurface.lock();
+  const auto surface = resource ? resource->m_surface.lock() : nullptr;
+  if (!surface)
+    return;
+  const auto &buffer = surface->m_current.buffer;
+  const auto tex = buffer ? buffer->m_texture : nullptr;
+  // Cheap tests first: every frame of an RGB background ends at one of them.
+  if (!tex || !omarchyAmbientFormatYUV(tex->m_drmFormat)) {
+    // Gone from YUV (an RGB buffer, or none): any copy is given back.
+    if (omarchyAmbientAnyCMCopy()) {
+      if (auto *hook = omarchyAmbientHookOf(layer))
+        omarchyAmbientCMRelease(*hook);
+    }
+    return;
+  }
+  omarchyAmbientExternalYUV(layer, surface, tex);
+  omarchyAmbientCMFrame(layer, surface, tex, hidden, force);
+}
+
 // name=matrix/range, ... as hyprctl ambient yuv and caps print them.
 static std::string omarchyAmbientYUVOverridesText() {
   std::string out;
@@ -1463,13 +1893,32 @@ static std::string omarchyAmbientYUVOverridesText() {
   return out.empty() ? "none" : out;
 }
 
+// Every background on screen read again at once (hyprctl ambient yuv or
+// yuv_cm changed): its frame is imported or copied again and its output
+// redrawn.
+static void omarchyAmbientRedoYUV() {
+  for (const auto &hook : g_pOmarchyAmbient->layerHooks) {
+    const auto layer = hook.layer.lock();
+    if (!layer || !layer->mapped())
+      continue;
+    omarchyAmbientUnlockYUV(layer, false, true);
+    if (const auto monitor = layer->m_monitor.lock())
+      g_pHyprRenderer->damageMonitor(monitor);
+  }
+}
+
 // hyprctl ambient yuv [<OUTPUT> <matrix> [range]]: the matrix and range the
 // YUV frames of an output's background are read with, when the size's rule
 // is wrong for the stream (logic.hpp). Lasts until the plugin is unloaded.
 // It reaches the textures already showing at once: each is imported again on
 // its background's next commit, and the ones on screen right here.
+static IPC::Socket1::SResponse omarchyAmbientYUVCMCommand(const IPC::Socket1::SRequest &request);
+
 static IPC::Socket1::SResponse omarchyAmbientYUVCommand(const IPC::Socket1::SRequest &request) {
   auto &g = *g_pOmarchyAmbient;
+  // "ambient yuv_cm" shares this prefix; Hyprland hands it here.
+  if (omarchyAmbientIsYUVCMCommand(request.command))
+    return omarchyAmbientYUVCMCommand(request);
   const auto command = omarchyAmbientParseYUV(request.command);
   if (!command)
     return {"usage: hyprctl ambient yuv [<OUTPUT|*> <bt601|bt709|bt2020|auto> [narrow|full|auto]]"};
@@ -1487,14 +1936,25 @@ static IPC::Socket1::SResponse omarchyAmbientYUVCommand(const IPC::Socket1::SReq
   else
     g.yuvOverrides.insert_or_assign(std::string(command->output), command->over);
   g.yuvEpoch++;
-  for (const auto &hook : g.layerHooks) {
-    const auto layer = hook.layer.lock();
-    if (!layer || !layer->mapped())
-      continue;
-    omarchyAmbientUnlockYUV(layer);
-    if (const auto monitor = layer->m_monitor.lock())
-      g_pHyprRenderer->damageMonitor(monitor);
-  }
+  omarchyAmbientRedoYUV();
+  return {"ok"};
+}
+
+// hyprctl ambient yuv_cm [auto|on|off]: whether a YUV background's frames are
+// copied to RGB for Hyprland's colour management (logic.hpp). No word prints
+// the mode. Lasts until the plugin is unloaded; the backgrounds on screen
+// change at once.
+static IPC::Socket1::SResponse omarchyAmbientYUVCMCommand(const IPC::Socket1::SRequest &request) {
+  auto &g = *g_pOmarchyAmbient;
+  const auto command = omarchyAmbientParseYUVCM(request.command);
+  if (!command)
+    return {"usage: hyprctl ambient yuv_cm [auto|on|off]"};
+  if (command->query)
+    return {std::string(omarchyAmbientYUVCMModeName(g.yuvCmMode))};
+  if (command->mode == g.yuvCmMode)
+    return {"ok"};
+  g.yuvCmMode = command->mode;
+  omarchyAmbientRedoYUV();
   return {"ok"};
 }
 
@@ -1502,6 +1962,9 @@ static IPC::Socket1::SResponse omarchyAmbientYUVCommand(const IPC::Socket1::SReq
 static IPC::Socket1::SResponse omarchyAmbientCapsCommand(const IPC::Socket1::SRequest &request) {
   auto &g = *g_pOmarchyAmbient;
   const bool external = omarchyAmbientExternalCapable();
+  omarchyAmbientCMCapable();
+  const std::optional<bool> cmProbe =
+      g.cmProbe == eOmarchyAmbientProbe::UNKNOWN ? std::nullopt : std::optional<bool>(g.cmProbe == eOmarchyAmbientProbe::YES);
 #if defined(__x86_64__)
   const std::string arch = "x86_64";
 #elif defined(__aarch64__)
@@ -1535,6 +1998,14 @@ static IPC::Socket1::SResponse omarchyAmbientCapsCommand(const IPC::Socket1::SRe
       {"yuv_failed", g.stats.yuvFailed},
       {"yuv_refreshed", g.stats.yuvRefreshed},
       {"yuv_reattach", uint64_t(omarchyAmbientYUVReattach(g.yuvReattach->value(), g.glNvidia))},
+      {"hdr_yuv_cm", std::string(omarchyAmbientProbeText(cmProbe))},
+      {"hdr_yuv_cm_reason", g.cmReason},
+      {"yuv_cm", std::string(omarchyAmbientYUVCMModeName(g.yuvCmMode))},
+      {"yuv_cm_format", std::string(omarchyAmbientCMFormatName(g.cmFormat))},
+      {"yuv_cm_active", uint64_t(std::ranges::count_if(g.layerHooks, [](const auto &hook) { return hook.cm.tex != nullptr; }))},
+      {"yuv_cm_blits", g.stats.yuvCmBlits},
+      {"yuv_cm_skipped", g.stats.yuvCmSkipped},
+      {"yuv_cm_failed", g.stats.yuvCmFailed},
       {"scene_gate", uint64_t(g.sceneGate->value())},
       {"scene_generation", g.sceneGeneration},
       {"scene_walks", g.stats.sceneWalks},
@@ -1911,8 +2382,11 @@ static void omarchyAmbientAfterCommit(SOmarchyAmbientLayerHook &hook) {
   auto commit = std::move(g.commit);
   g.commit = {};
   const auto layer = hook.layer.lock();
-  // Whatever became of the commit, the buffer it brought is drawn right.
-  omarchyAmbientUnlockYUV(layer);
+  // Whatever became of the commit, the buffer it brought is drawn right. A
+  // commit whose clip kept nothing of the background (every bit of it under
+  // opaque windows) makes no RGB copy; the copy is owed until it shows.
+  const bool hidden = commit.active && commit.clipped && layer && commit.layer == layer && commit.clip().empty();
+  omarchyAmbientUnlockYUV(layer, hidden);
   if (!commit.active || !layer || commit.layer != layer)
     return;
 
@@ -2040,6 +2514,31 @@ static void omarchyAmbientBlurCatchUp(const PHLMONITOR &monitor, const SOmarchyA
     omarchyAmbientArmIn(g.blurTimer, blur.last + *interval - now + OMARCHY_AMBIENT_BLUR_SETTLE);
 }
 
+// Before a frame of an output: a background whose RGB copy was skipped while
+// nothing of it showed gets its blit once some of it shows again (a window
+// moved away from a scene that stopped committing). One look at the hooks;
+// nothing when no copy is owed.
+static void omarchyAmbientCMCatchUp(const PHLMONITOR &monitor) {
+  auto &g = *g_pOmarchyAmbient;
+  if (std::ranges::none_of(g.layerHooks, [](const auto &hook) { return hook.cm.stale; }))
+    return;
+  const auto it = g.looks.find(monitor->m_name);
+  if (it == g.looks.end() || !it->second.valid)
+    return;
+  const auto &view = it->second.view;
+  if (view.state != eOmarchyAmbientState::VISIBLE && view.state != eOmarchyAmbientState::COVERED)
+    return;
+  for (auto &hook : g.layerHooks) {
+    if (!hook.cm.stale)
+      continue;
+    const auto layer = hook.layer.lock();
+    if (!layer || layer->m_monitor.lock() != monitor || view.unoccluded.copy().intersect(CRegion{layer->m_geometry}).empty())
+      continue;
+    // Releases or blits this hook's copy; the hook list itself stays put.
+    omarchyAmbientUnlockYUV(layer, false, true);
+  }
+}
+
 // Hyprutils signals call their listeners in the order they were added, and
 // CLayerSurface adds its commit listener when the layer is created. Moving
 // ours to the front makes it run right before onCommit.
@@ -2054,9 +2553,20 @@ struct SOmarchyAmbientSignalAccess : Hyprutils::Signal::CSignalBase {
   }
 };
 
+// The hooks of layers that are gone, with their RGB copies.
+static void omarchyAmbientDropGoneHooks() {
+  auto &g = *g_pOmarchyAmbient;
+  std::erase_if(g.layerHooks, [](auto &hook) {
+    if (!hook.layer.expired() && !hook.resource.expired())
+      return false;
+    omarchyAmbientCMRelease(hook);
+    return true;
+  });
+}
+
 static void omarchyAmbientHookLayer(const PHLLS &layer) {
   auto &g = *g_pOmarchyAmbient;
-  std::erase_if(g.layerHooks, [](const auto &hook) { return hook.layer.expired() || hook.resource.expired(); });
+  omarchyAmbientDropGoneHooks();
   if (!layer || !omarchyAmbientNamespace(layer->m_namespace))
     return;
   const auto resource = layer->m_layerSurface.lock();
@@ -2254,6 +2764,10 @@ static void omarchyAmbientLayerChanged(const PHLLS &layer, bool opened) {
     return;
   if (opened)
     omarchyAmbientHookLayer(layer);
+  else if (auto *hook = omarchyAmbientHookOf(layer))
+    omarchyAmbientCMRelease(*hook); // made again from the next frame if it maps again
+  if (!opened)
+    omarchyAmbientDropGoneHooks();
   omarchyAmbientReportAll();
   omarchyAmbientSyncTimer();
 }
@@ -2336,6 +2850,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
       return;
     if (const auto view = omarchyAmbientReport(monitor))
       omarchyAmbientBlurCatchUp(monitor, *view);
+    omarchyAmbientCMCatchUp(monitor);
   }));
   // A hardware cursor moves without drawing a frame. Only the pointer
   // entering or leaving a window or the output is looked into, and not again
@@ -2441,6 +2956,19 @@ APICALL EXPORT void PLUGIN_EXIT() {
     return;
   auto &g = *g_pOmarchyAmbient;
   g.listeners.clear();
+  // Every surface draws its buffer's own texture again before the copies,
+  // the blit's program and its vertex array go.
+  for (auto &hook : g.layerHooks)
+    omarchyAmbientCMRelease(hook);
+  if ((g.cmProgram || g.cmVao) && Render::GL::g_pHyprOpenGL) {
+    Render::GL::g_pHyprOpenGL->makeEGLCurrent();
+    if (g.cmProgram)
+      glDeleteProgram(g.cmProgram);
+    if (g.cmVao)
+      glDeleteVertexArrays(1, &g.cmVao);
+  }
+  g.cmProgram = 0;
+  g.cmVao = 0;
   g.layerHooks.clear();
   g.layerWatches.clear();
   g.windowWatches.clear();

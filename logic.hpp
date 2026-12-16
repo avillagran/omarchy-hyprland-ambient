@@ -764,3 +764,152 @@ inline std::optional<int64_t> omarchyAmbientParseKeywordInt(std::string_view val
   }
   return out < min ? min : out > max ? max : out;
 }
+
+// ---------------------------------------------------------------------------
+// HDR colour management of YUV backgrounds. Hyprland 0.57 draws an external
+// texture with ext.frag, which has no colour management: on an HDR or wide
+// gamut output (any output whose frames go through Hyprland's CM shader) the
+// video's sRGB values land unconverted and look washed out or oversaturated.
+// There the plugin blits each new YUV frame 1:1 into an RGB texture of the
+// background's own (RGB10_A2, else RGBA8) and hands Hyprland that texture,
+// which it draws with its CM shader like any sRGB surface. Elsewhere the
+// external texture is drawn as it is, with no copy.
+
+// hyprctl ambient yuv_cm [auto|on|off]. auto: blit where Hyprland's CM shader
+// runs; on: blit on every output; off: never.
+enum class eOmarchyAmbientYUVCMMode : uint8_t { AUTO, ON, OFF };
+
+constexpr std::string_view omarchyAmbientYUVCMModeName(eOmarchyAmbientYUVCMMode mode) {
+  switch (mode) {
+  case eOmarchyAmbientYUVCMMode::ON: return "on";
+  case eOmarchyAmbientYUVCMMode::OFF: return "off";
+  case eOmarchyAmbientYUVCMMode::AUTO: break;
+  }
+  return "auto";
+}
+
+constexpr std::optional<eOmarchyAmbientYUVCMMode> omarchyAmbientParseYUVCMMode(std::string_view word) {
+  if (word == "auto")
+    return eOmarchyAmbientYUVCMMode::AUTO;
+  if (word == "on" || word == "1" || word == "true")
+    return eOmarchyAmbientYUVCMMode::ON;
+  if (word == "off" || word == "0" || word == "false")
+    return eOmarchyAmbientYUVCMMode::OFF;
+  return std::nullopt;
+}
+
+// "ambient yuv_cm" alone asks for the mode; one word sets it. It shares the
+// "ambient yuv" prefix, so the yuv command hands it over (main.cpp).
+struct SOmarchyAmbientYUVCMCommand {
+  bool query = false;
+  eOmarchyAmbientYUVCMMode mode = eOmarchyAmbientYUVCMMode::AUTO;
+};
+
+constexpr std::string_view OMARCHY_AMBIENT_YUV_CM_PREFIX = "ambient yuv_cm";
+
+constexpr bool omarchyAmbientIsYUVCMCommand(std::string_view command) {
+  if (!command.starts_with(OMARCHY_AMBIENT_YUV_CM_PREFIX))
+    return false;
+  command.remove_prefix(OMARCHY_AMBIENT_YUV_CM_PREFIX.size());
+  return command.empty() || command.front() == ' ' || command.front() == '\t' || command.front() == '\n';
+}
+
+constexpr std::optional<SOmarchyAmbientYUVCMCommand> omarchyAmbientParseYUVCM(std::string_view command) {
+  if (!omarchyAmbientIsYUVCMCommand(command))
+    return std::nullopt;
+  command.remove_prefix(OMARCHY_AMBIENT_YUV_CM_PREFIX.size());
+  const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\n'; };
+  while (!command.empty() && blank(command.front()))
+    command.remove_prefix(1);
+  while (!command.empty() && blank(command.back()))
+    command.remove_suffix(1);
+  if (command.empty())
+    return SOmarchyAmbientYUVCMCommand{.query = true, .mode = eOmarchyAmbientYUVCMMode::AUTO};
+  const auto mode = omarchyAmbientParseYUVCMMode(command);
+  if (!mode)
+    return std::nullopt; // a typo or a second word must not pass for auto
+  return SOmarchyAmbientYUVCMCommand{.query = false, .mode = *mode};
+}
+
+// What the output a background is on says about colour management.
+struct SOmarchyAmbientCMOutput {
+  bool known = false;      // the layer has an output
+  bool inHDR = false;      // CMonitor::inHDR()
+  bool noShaderCM = true;  // CMonitor::doesNoShaderCM(): no CM shader runs for sRGB content
+  bool cmEnabled = true;   // render:cm_enabled
+};
+
+// Whether the background's YUV frames go through the RGB copy. auto blits
+// only where Hyprland's CM shader would convert an sRGB surface (HDR, or a
+// wide gamut output), so plain SDR outputs keep the zero-copy path.
+constexpr bool omarchyAmbientWantCMBlit(eOmarchyAmbientYUVCMMode mode, const SOmarchyAmbientCMOutput &out) {
+  switch (mode) {
+  case eOmarchyAmbientYUVCMMode::ON: return true;
+  case eOmarchyAmbientYUVCMMode::OFF: return false;
+  case eOmarchyAmbientYUVCMMode::AUTO: break;
+  }
+  return out.known && out.cmEnabled && (out.inHDR || !out.noShaderCM);
+}
+
+// The RGB copy's storage: 10 bits a channel where the driver renders to it,
+// 8 bits else, none when neither makes a complete framebuffer.
+enum class eOmarchyAmbientCMFormat : uint8_t { NONE, RGB10A2, RGBA8 };
+
+constexpr eOmarchyAmbientCMFormat omarchyAmbientPickCMFormat(bool rgb10a2Complete, bool rgba8Complete) {
+  return rgb10a2Complete ? eOmarchyAmbientCMFormat::RGB10A2 : rgba8Complete ? eOmarchyAmbientCMFormat::RGBA8 : eOmarchyAmbientCMFormat::NONE;
+}
+
+constexpr std::string_view omarchyAmbientCMFormatName(eOmarchyAmbientCMFormat format) {
+  switch (format) {
+  case eOmarchyAmbientCMFormat::RGB10A2: return "rgb10a2";
+  case eOmarchyAmbientCMFormat::RGBA8: return "rgba8";
+  case eOmarchyAmbientCMFormat::NONE: break;
+  }
+  return "none";
+}
+
+// The DRM format the copy's texture says it holds: GL_RGB10_A2 with
+// GL_UNSIGNED_INT_2_10_10_10_REV is R in the low bits, XBGR2101010; GL_RGBA8
+// is R first in memory, ABGR8888.
+constexpr uint32_t omarchyAmbientCMDrmFormat(eOmarchyAmbientCMFormat format) {
+  switch (format) {
+  case eOmarchyAmbientCMFormat::RGB10A2: return DRM_FORMAT_XBGR2101010;
+  case eOmarchyAmbientCMFormat::RGBA8: return DRM_FORMAT_ABGR8888;
+  case eOmarchyAmbientCMFormat::NONE: break;
+  }
+  return DRM_FORMAT_INVALID;
+}
+
+// hdr_yuv_cm in caps: 1 or 0 once probed, unknown before.
+constexpr std::string_view omarchyAmbientProbeText(std::optional<bool> probed) {
+  return !probed ? "unknown" : *probed ? "1" : "0";
+}
+
+// What one look at a YUV background's frame does with the RGB copy.
+enum class eOmarchyAmbientCMStep : uint8_t {
+  RELEASE, // draw the external texture; give the copy back if there is one
+  KEEP,    // the copy already shows this frame
+  SKIP,    // hidden: no blit now, one owed once it shows (stale)
+  BLIT,    // copy this frame and show the copy
+};
+
+struct SOmarchyAmbientCMFrame {
+  bool want = false;          // omarchyAmbientWantCMBlit
+  bool external = false;      // the frame's texture is on GL_TEXTURE_EXTERNAL_OES
+  bool capable = false;       // the blit's shader and framebuffer work here
+  bool failedSource = false;  // a blit of this very texture failed before
+  bool showingCopy = false;   // the surface draws the copy now
+  bool newBuffer = false;     // the commit brought a buffer
+  bool hidden = false;        // the commit's clip left nothing of the background
+  bool force = false;         // the hint or mode changed, or a stale copy now shows
+};
+
+constexpr eOmarchyAmbientCMStep omarchyAmbientCMStepFor(const SOmarchyAmbientCMFrame &f) {
+  if (!f.want || !f.external || !f.capable || f.failedSource)
+    return eOmarchyAmbientCMStep::RELEASE;
+  if (f.showingCopy && !f.newBuffer && !f.force)
+    return eOmarchyAmbientCMStep::KEEP;
+  if (f.hidden && !f.force)
+    return eOmarchyAmbientCMStep::SKIP;
+  return eOmarchyAmbientCMStep::BLIT;
+}
