@@ -4,7 +4,10 @@
 // rest of the plugin.
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <charconv>
 #include <drm_fourcc.h>
@@ -34,6 +37,13 @@ constexpr bool omarchyAmbientFormatYUV(uint32_t format) {
 #ifdef DRM_FORMAT_NV15
   case DRM_FORMAT_NV15:
 #endif
+#ifdef DRM_FORMAT_NV20
+  case DRM_FORMAT_NV20:
+  case DRM_FORMAT_NV30:
+#endif
+#ifdef DRM_FORMAT_P030
+  case DRM_FORMAT_P030:
+#endif
   // three planes
   case DRM_FORMAT_YUV410:
   case DRM_FORMAT_YVU410:
@@ -48,6 +58,21 @@ constexpr bool omarchyAmbientFormatYUV(uint32_t format) {
 #ifdef DRM_FORMAT_Q410
   case DRM_FORMAT_Q410:
   case DRM_FORMAT_Q401:
+#endif
+#ifdef DRM_FORMAT_S010
+  case DRM_FORMAT_S010:
+  case DRM_FORMAT_S210:
+  case DRM_FORMAT_S410:
+#endif
+#ifdef DRM_FORMAT_S012
+  case DRM_FORMAT_S012:
+  case DRM_FORMAT_S212:
+  case DRM_FORMAT_S412:
+#endif
+#ifdef DRM_FORMAT_S016
+  case DRM_FORMAT_S016:
+  case DRM_FORMAT_S216:
+  case DRM_FORMAT_S416:
 #endif
   // packed
   case DRM_FORMAT_YUYV:
@@ -75,13 +100,98 @@ constexpr bool omarchyAmbientFormatYUV(uint32_t format) {
 
 // The matrix a YUV frame of this size was most likely encoded with: BT.709
 // from 720p up (HD), BT.601 below (SD), the convention every player follows
-// when the stream says nothing. EGL_EXT_image_dma_buf_import defaults to
-// BT.601 narrow range, so only BT.709 needs the image imported again with
-// EGL_YUV_COLOR_SPACE_HINT_EXT.
+// when the stream says nothing. The bit depth changes nothing: a 10-bit P010
+// frame from a hardware decoder follows the same rule. Both are asked for by
+// name: EGL_EXT_image_dma_buf_import leaves the matrix of an image imported
+// without EGL_YUV_COLOR_SPACE_HINT_EXT to the driver, and NVIDIA, Mesa and
+// AGX do not agree on it.
 enum class eOmarchyAmbientYUVMatrix : uint8_t { BT601, BT709 };
 
 constexpr eOmarchyAmbientYUVMatrix omarchyAmbientYUVMatrix(int width, int height) {
   return height >= 720 || width >= 1280 ? eOmarchyAmbientYUVMatrix::BT709 : eOmarchyAmbientYUVMatrix::BT601;
+}
+
+// EGL's names by value, so the attribute list of an import is built and
+// checked here without EGL's headers. main.cpp asserts every one of them
+// against <EGL/egl.h> and <EGL/eglext.h>.
+inline constexpr int32_t OMARCHY_AMBIENT_EGL_NONE = 0x3038, OMARCHY_AMBIENT_EGL_TRUE = 1, OMARCHY_AMBIENT_EGL_HEIGHT = 0x3056, OMARCHY_AMBIENT_EGL_WIDTH = 0x3057,
+                         OMARCHY_AMBIENT_EGL_IMAGE_PRESERVED = 0x30D2, OMARCHY_AMBIENT_EGL_LINUX_DRM_FOURCC = 0x3271, OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT = 0x327B,
+                         OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT = 0x327C, OMARCHY_AMBIENT_EGL_ITU_REC601 = 0x327F, OMARCHY_AMBIENT_EGL_ITU_REC709 = 0x3280,
+                         OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE = 0x3283;
+// Per plane: fd, offset, pitch, modifier low and high.
+inline constexpr int32_t OMARCHY_AMBIENT_EGL_PLANE[4][5] = {
+    {0x3272, 0x3273, 0x3274, 0x3443, 0x3444}, {0x3275, 0x3276, 0x3277, 0x3445, 0x3446}, {0x3278, 0x3279, 0x327A, 0x3447, 0x3448}, {0x3440, 0x3441, 0x3442, 0x3449, 0x344A}};
+
+// What the import says of a frame's colours: its matrix, and narrow range
+// (16-235, or 64-940 of 10 bits), which is what video decoders hand out.
+struct SOmarchyAmbientYUVHint {
+  int32_t colorSpace = 0, range = 0;
+  constexpr bool operator==(const SOmarchyAmbientYUVHint &) const = default;
+};
+
+constexpr SOmarchyAmbientYUVHint omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix matrix) {
+  return {matrix == eOmarchyAmbientYUVMatrix::BT709 ? OMARCHY_AMBIENT_EGL_ITU_REC709 : OMARCHY_AMBIENT_EGL_ITU_REC601, OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE};
+}
+
+// A dmabuf as the import needs it, apart from Aquamarine's type.
+struct SOmarchyAmbientDmabuf {
+  int32_t width = 0, height = 0;
+  uint32_t format = 0;
+  int planes = 0;
+  std::array<int, 4> fds{-1, -1, -1, -1};
+  std::array<uint32_t, 4> offsets{}, strides{};
+  uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+};
+
+// 6 for the size and format, 10 a plane at most, 4 of hints, 2 and the end.
+using OmarchyAmbientEGLAttribs = std::array<int32_t, 64>;
+
+// The attribute list eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT) takes for a YUV
+// dmabuf with its matrix and range named. Returns how many entries it wrote,
+// EGL_NONE included, or 0 for a buffer that cannot be imported (no size, no
+// plane or more than four, a missing fd). `modifiers` says whether the driver
+// has EGL_EXT_image_dma_buf_import_modifiers; a buffer without a modifier
+// names none either way. One plane (YUYV), two (NV12, 10-bit P010 with the
+// same layout in 16-bit samples) and three (YUV420) all go the same way.
+constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, bool modifiers, eOmarchyAmbientYUVMatrix matrix, OmarchyAmbientEGLAttribs &out) {
+  if (buffer.width <= 0 || buffer.height <= 0 || buffer.planes <= 0 || buffer.planes > 4)
+    return 0;
+  for (int plane = 0; plane < buffer.planes; plane++) {
+    if (buffer.fds[size_t(plane)] < 0)
+      return 0;
+  }
+  const bool withModifier = modifiers && buffer.modifier != DRM_FORMAT_MOD_INVALID;
+  size_t i = 0;
+  out[i++] = OMARCHY_AMBIENT_EGL_WIDTH;
+  out[i++] = buffer.width;
+  out[i++] = OMARCHY_AMBIENT_EGL_HEIGHT;
+  out[i++] = buffer.height;
+  out[i++] = OMARCHY_AMBIENT_EGL_LINUX_DRM_FOURCC;
+  out[i++] = int32_t(buffer.format);
+  for (int plane = 0; plane < buffer.planes; plane++) {
+    const auto &name = OMARCHY_AMBIENT_EGL_PLANE[plane];
+    out[i++] = name[0];
+    out[i++] = buffer.fds[size_t(plane)];
+    out[i++] = name[1];
+    out[i++] = int32_t(buffer.offsets[size_t(plane)]);
+    out[i++] = name[2];
+    out[i++] = int32_t(buffer.strides[size_t(plane)]);
+    if (withModifier) {
+      out[i++] = name[3];
+      out[i++] = int32_t(uint32_t(buffer.modifier & 0xFFFFFFFF));
+      out[i++] = name[4];
+      out[i++] = int32_t(uint32_t(buffer.modifier >> 32));
+    }
+  }
+  const auto hint = omarchyAmbientYUVHint(matrix);
+  out[i++] = OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT;
+  out[i++] = hint.colorSpace;
+  out[i++] = OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT;
+  out[i++] = hint.range;
+  out[i++] = OMARCHY_AMBIENT_EGL_IMAGE_PRESERVED;
+  out[i++] = OMARCHY_AMBIENT_EGL_TRUE;
+  out[i++] = OMARCHY_AMBIENT_EGL_NONE;
+  return i;
 }
 
 // What the plugin knows of a texture the background just committed.
@@ -134,6 +244,35 @@ struct SOmarchyAmbientGateInput {
   OmarchyAmbientClock::duration revalidate{}; // what no event announces is caught within this
 };
 
+// The catch-all backs off. It starts at 100 ms; every revalidation that walks
+// and finds the scene as the last walk left it doubles the wait, up to 2 s
+// (100, 200, 400, 800, 1600, 2000), so a still desktop is walked every other
+// second instead of ten times a second. Anything that says the scene may have
+// changed puts it back to 100 ms at once: an event, a changed key, an
+// animation or a drag, and a walk that found the scene changed. So what no
+// event announces is seen no later than about as long as the desktop had been
+// still before it, and never later than 2 s.
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_REVALIDATE_MIN = std::chrono::milliseconds(100);
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_REVALIDATE_MAX = std::chrono::milliseconds(2000);
+
+constexpr OmarchyAmbientClock::duration omarchyAmbientRevalidateClamp(OmarchyAmbientClock::duration interval) {
+  return std::clamp(interval, OMARCHY_AMBIENT_REVALIDATE_MIN, OMARCHY_AMBIENT_REVALIDATE_MAX);
+}
+
+// The wait after a walk, from the gate the walk was decided on (`revalidate`
+// is the wait it ran under) and whether it found the scene changed. A walk
+// taken before the wait was over with nothing announced (hyprctl ambient,
+// scene_gate = false) and nothing changed proves no rest: the wait stays.
+constexpr OmarchyAmbientClock::duration omarchyAmbientRevalidateNext(const SOmarchyAmbientGateInput &in, bool sceneChanged) {
+  const bool announced = !in.valid || in.generation != in.walkedGeneration || in.keyChanged || in.moving;
+  if (announced || sceneChanged)
+    return OMARCHY_AMBIENT_REVALIDATE_MIN;
+  const auto current = omarchyAmbientRevalidateClamp(in.revalidate);
+  if (in.sinceWalk < current)
+    return current;
+  return omarchyAmbientRevalidateClamp(current * 2);
+}
+
 // Why a look walks: CHANGE when something says the scene may have changed (an
 // event, a changed key, an animation, the gate off or a forced look),
 // REVALIDATE when only the periodic catch-all for what no event announces is
@@ -156,6 +295,7 @@ constexpr bool omarchyAmbientMustWalk(const SOmarchyAmbientGateInput &in) {
 // output keeps the damage it declared exactly as it is. Logical boxes.
 struct SOmarchyAmbientBox {
   double x = 0, y = 0, w = 0, h = 0;
+  constexpr bool operator==(const SOmarchyAmbientBox &) const = default;
 };
 
 constexpr bool omarchyAmbientBoxInside(const SOmarchyAmbientBox &inner, const SOmarchyAmbientBox &outer) {
@@ -167,34 +307,83 @@ constexpr bool omarchyAmbientClipFast(bool occludersEmpty, bool holding, const S
   return occludersEmpty && !holding && omarchyAmbientBoxInside(geometry, output);
 }
 
+// The other path cuts the commit's damage to what no opaque window hides of
+// the background's box, less the glass while it is held. That region is the
+// same for every commit until the look's regions change (its version), the
+// background's box does, or the hold comes or goes: it is built once and kept
+// under this key. A hold alternates with its releases several times a second,
+// so each of the two has a slot of its own and neither evicts the other.
+struct SOmarchyAmbientClipKey {
+  uint64_t version = 0; // SOmarchyAmbientView::version
+  SOmarchyAmbientBox geometry;
+  bool holding = false;
+  bool valid = false;
+  constexpr bool operator==(const SOmarchyAmbientClipKey &) const = default;
+};
+
+constexpr SOmarchyAmbientClipKey omarchyAmbientClipKey(uint64_t version, const SOmarchyAmbientBox &geometry, bool holding) {
+  return {.version = version, .geometry = geometry, .holding = holding, .valid = true};
+}
+
+constexpr size_t omarchyAmbientClipSlot(bool holding) { return holding ? 1 : 0; }
+
+constexpr bool omarchyAmbientClipFresh(const SOmarchyAmbientClipKey &cached, const SOmarchyAmbientClipKey &wanted) {
+  return cached.valid && wanted.valid && cached == wanted;
+}
+
 // ---------------------------------------------------------------------------
-// Glass hold. A bar on the top layer that Hyprland blurs live (no xray)
+// Glass hold. A layer above the windows that Hyprland blurs live (no xray)
 // redraws its blur wherever the background's damage reaches under it, every
-// frame of the scene. With glass_hold_fps set, the bar's own box (not the halo
-// Hyprland's blur grows around damage) is left out of the background's damage
-// except glass_hold_fps times a second.
+// frame of the scene. With glass_hold_fps set, what such a layer blurs (not
+// the halo Hyprland's blur grows around damage) is left out of the
+// background's damage except glass_hold_fps times a second.
 //
-// A layer is a bar when it runs edge to edge along one side of the output but
-// does not cover all of it: a full-output layer is a launcher or a picker.
-constexpr bool omarchyAmbientGlassBar(const SOmarchyAmbientBox &box, const SOmarchyAmbientBox &output) {
-  if (box.w <= 0 || box.h <= 0)
+// Any shape counts: a bar from edge to edge, a dock in the middle of one, a
+// full-output picker. Only the top and overlay layers do (a layer under the
+// windows is no glass over them), and an xray layer reads the precomputed
+// blur instead, which blur_fps already holds.
+inline constexpr uint32_t OMARCHY_AMBIENT_LAYER_BOTTOM = 1; // zwlr_layer_shell_v1.layer
+inline constexpr uint32_t OMARCHY_AMBIENT_LAYER_TOP = 2;
+
+constexpr bool omarchyAmbientGlassLayer(uint32_t level, bool blurs, bool xray, const SOmarchyAmbientBox &box, const SOmarchyAmbientBox &output) {
+  if (level < OMARCHY_AMBIENT_LAYER_TOP || !blurs || xray || box.w <= 0 || box.h <= 0)
     return false;
-  const bool fullWidth = box.w >= output.w, fullHeight = box.h >= output.h;
-  return (fullWidth || fullHeight) && !(fullWidth && fullHeight);
+  return box.x < output.x + output.w && box.x + box.w > output.x && box.y < output.y + output.h && box.y + box.h > output.y;
+}
+
+// A background that just mapped fades in (Ambient's --from-still crossfade
+// runs 250 to 300 ms): for a second after the map nothing is held, or the
+// fade would step behind the glass at glass_hold_fps.
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_GLASS_MAP_GRACE = std::chrono::milliseconds(1000);
+
+constexpr bool omarchyAmbientGlassGrace(OmarchyAmbientClock::time_point now, OmarchyAmbientClock::time_point mappedAt,
+                                        OmarchyAmbientClock::duration grace = OMARCHY_AMBIENT_GLASS_MAP_GRACE) {
+  return now - mappedAt < grace;
+}
+
+// The rate the hold runs at for one commit: none (0) with the setting off or
+// within the grace of a map.
+constexpr int omarchyAmbientGlassFps(int64_t setting, bool grace) {
+  return setting <= 0 || grace ? 0 : int(std::min<int64_t>(setting, 240));
 }
 
 struct SOmarchyAmbientGlassClock {
-  OmarchyAmbientClock::time_point last{}; // when the bar last got the background's damage
+  OmarchyAmbientClock::time_point last{}; // when the glass last got the background's damage
   OmarchyAmbientClock::time_point lastHeld{};
-  bool owed = false; // damage was held back since `last`
+  bool owed = false;        // damage was held back since `last`
+  uint64_t heldVersion = 0; // the look the commits held back were cut by
 };
 
-// Does this commit release the hold (true: the bar gets this commit's damage)
-// or keep it (false: the bar's box is left out)? 0 fps never holds.
+constexpr OmarchyAmbientClock::duration omarchyAmbientGlassInterval(int fps) {
+  return fps <= 0 ? OmarchyAmbientClock::duration{} : std::chrono::duration_cast<OmarchyAmbientClock::duration>(std::chrono::duration<double>(1.0 / double(fps)));
+}
+
+// Does this commit release the hold (true: the glass gets this commit's
+// damage) or keep it (false: the glass is left out)? 0 fps never holds.
 //
 // A release that ends a hold sets *catchUp: the commits held back damaged
-// parts of the bar's box this commit may not touch (an SVG or web background
-// damages only what changed), so the caller damages the whole box, as the
+// parts of the glass this commit may not touch (an SVG or web background
+// damages only what changed), so the caller damages all of the glass, as the
 // glass tick does, or those parts keep showing the frame the hold began on.
 inline bool omarchyAmbientGlassRelease(SOmarchyAmbientGlassClock &clock, OmarchyAmbientClock::time_point now, int fps, bool *catchUp = nullptr) {
   if (catchUp)
@@ -208,12 +397,53 @@ inline bool omarchyAmbientGlassRelease(SOmarchyAmbientGlassClock &clock, Omarchy
   };
   if (fps <= 0)
     return release();
-  const auto interval = std::chrono::duration_cast<OmarchyAmbientClock::duration>(std::chrono::duration<double>(1.0 / double(fps)));
-  if (now - clock.last >= interval)
+  if (now - clock.last >= omarchyAmbientGlassInterval(fps))
     return release();
   clock.owed = true;
   clock.lastHeld = now;
   return false;
+}
+
+// Did the glass sit elsewhere when the hold began? Then the held commits
+// were cut by another shape than the one to catch up now, and the caller
+// damages the whole output once instead of the glass.
+constexpr bool omarchyAmbientGlassMoved(const SOmarchyAmbientGlassClock &clock, uint64_t version) { return clock.heldVersion != version; }
+
+// The glass timer. While commits keep arriving, the first one after 1/fps
+// releases the hold by itself, on the scene's own beat: a timer that damaged
+// the glass in between would draw a frame of its own each time (measured on
+// a 30 fps scene with glass_hold_fps = 10: gpu busy 41 % -> 56 %). So the
+// timer only catches up for a scene that stopped committing: once no commit
+// was held for `settle` (longer than the gap between two frames of a 24 fps
+// video), and never before the hold is due.
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_GLASS_SETTLE = std::chrono::milliseconds(60);
+
+inline OmarchyAmbientClock::time_point omarchyAmbientGlassDue(const SOmarchyAmbientGlassClock &clock, int fps,
+                                                             OmarchyAmbientClock::duration settle = OMARCHY_AMBIENT_GLASS_SETTLE) {
+  return std::max(clock.lastHeld + settle, clock.last + omarchyAmbientGlassInterval(fps));
+}
+
+// The timer fired. True: the hold is caught up now (the clock is reset, the
+// caller damages the glass). False with *wait set: commits are still coming
+// or the hold is not due, look again then. False with *wait empty: nothing
+// is owed. A hold switched off (0 fps) while owed is caught up at once.
+inline bool omarchyAmbientGlassCatchUp(SOmarchyAmbientGlassClock &clock, OmarchyAmbientClock::time_point now, int fps, std::optional<OmarchyAmbientClock::duration> *wait,
+                                    OmarchyAmbientClock::duration settle = OMARCHY_AMBIENT_GLASS_SETTLE) {
+  if (wait)
+    wait->reset();
+  if (!clock.owed)
+    return false;
+  if (fps > 0) {
+    const auto due = omarchyAmbientGlassDue(clock, fps, settle);
+    if (now < due) {
+      if (wait)
+        *wait = due - now;
+      return false;
+    }
+  }
+  clock.owed = false;
+  clock.last = now;
+  return true;
 }
 
 // ---------------------------------------------------------------------------

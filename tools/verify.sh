@@ -236,7 +236,7 @@ check "glass_hold_fps is off and scene_gate on by default" [ "$(caps glass_hold_
 check "hyprctl keyword sets glass_hold_fps at once" bash -c '[ "$(hyprctl keyword plugin:ambient:glass_hold_fps 5)" = ok ] && [ "$(hyprctl ambient caps | sed -n "s/^glass_hold_fps=//p")" = 5 ]'
 check "hyprctl keyword clamps to the value's range" bash -c 'hyprctl keyword plugin:ambient:glass_hold_fps 9999 >/dev/null && [ "$(hyprctl ambient caps | sed -n "s/^glass_hold_fps=//p")" = 240 ]'
 hyprctl keyword plugin:ambient:glass_hold_fps 0 >/dev/null
-check "caps counts revalidation walks apart" bash -c 'hyprctl -j ambient caps | jq -e "(.scene_revalidated | type == \"number\") and .scene_revalidated <= .scene_walks and (.yuv_reattach == 0 or .yuv_reattach == 1)" >/dev/null'
+check "caps counts revalidation walks apart" bash -c 'hyprctl -j ambient caps | jq -e "(.scene_revalidated | type == \"number\") and .scene_revalidated <= .scene_walks and (.yuv_reattach == 0 or .yuv_reattach == 1) and (.scene_revalidate_ms <= 2000) and ([.yuv_bt601, .clip_rebuilt] | all(type == \"number\"))" >/dev/null'
 
 # A window with no Ambient background gets no events either.
 foot --app-id=plain -e sleep 600 >/dev/null 2>&1 &
@@ -345,7 +345,8 @@ dispatch 'hl.dsp.window.close({ window = "class:work" })'
 wait_windows 0
 check "closing the window shows it" event_is visible
 
-# The output turning off draws no frame; the once a second check sees it.
+# The output turning off draws no frame; its dpmsChanged signal has the
+# liveness check run right away (and the once a second check would see it).
 before=$(events_count)
 dispatch "hl.dsp.dpms({ action = \"disable\", monitor = \"$monitor\" })"
 check "an output that turns off is off" event_is off
@@ -516,9 +517,11 @@ if command -v weston-simple-egl >/dev/null; then
   pids+=($!)
   wait_windows 1
   check "a window opening moves the scene generation ($generation -> $(caps scene_generation))" [ "$(caps scene_generation)" -gt "$generation" ]
-  # Floated, made small and moved by IPC with animations off: no event says
-  # so, and the next walk within 100 ms sees it. (Tiled, it would hide all of
-  # what the scene changes, and a scene that gets no frame commits nothing.)
+  # Floated, made small and moved by IPC with animations off: the window's
+  # own resize signal announces the resize, no event the move, and the next
+  # revalidating walk sees it (100 ms after a change, backing off to 2 s on a
+  # still desktop). (Tiled, it would hide all of what the scene changes, and a
+  # scene that gets no frame commits nothing.)
   dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:gate" })'
   dispatch 'hl.dsp.window.resize({ window = "class:gate", x = 300, y = 200 })'
   dispatch 'hl.dsp.window.move({ window = "class:gate", x = 900, y = 480 })'
@@ -904,11 +907,13 @@ fi
 check "the HD NV12 background draws BT.709 red" pixel_near 640 360 255 0 0 16
 stop_nv12 11
 check "its ending leaves nothing to watch" json_is '.ambient == false'
-# SD (720x480 at the top left): BT.601 narrow range red, the EGL default.
-rebound=$(caps yuv_rebound) bt709=$(caps yuv_bt709)
+# SD (720x480 at the top left): BT.601 narrow range red, named in the import
+# like BT.709 is for HD, not left to the driver's default.
+rebound=$(caps yuv_rebound) bt709=$(caps yuv_bt709) bt601=$(caps yuv_bt601)
 check "an SD NV12 background commits its frames" start_nv12 11 omarchy-ambient-nv12 bottom 81 90 240 720 480
 check "its buffers move to GL_TEXTURE_EXTERNAL_OES too" [ "$(($(caps yuv_rebound) - rebound))" = 2 ]
-check "an SD frame keeps Hyprland's BT.601 image" [ "$(caps yuv_bt709)" = "$bt709" ]
+check "an SD frame is imported again as BT.601 ($(($(caps yuv_bt601) - bt601)) of 2), not as BT.709" \
+  [ "$(($(caps yuv_bt601) - bt601))" = 2 -a "$(caps yuv_bt709)" = "$bt709" ]
 check "the SD NV12 background draws BT.601 red" pixel_near 200 200 255 0 0 16
 stop_nv12 11
 # Above the windows the same name is no background: left as Hyprland made it.
