@@ -105,7 +105,13 @@ constexpr bool omarchyAmbientFormatYUV(uint32_t format) {
 // name: EGL_EXT_image_dma_buf_import leaves the matrix of an image imported
 // without EGL_YUV_COLOR_SPACE_HINT_EXT to the driver, and NVIDIA, Mesa and
 // AGX do not agree on it.
-enum class eOmarchyAmbientYUVMatrix : uint8_t { BT601, BT709 };
+//
+// A stream that says otherwise (BT.2020 HDR-less 4K, a full range camera or
+// screen capture) cannot tell the compositor: Wayland's dmabuf protocol
+// carries no matrix. `hyprctl ambient yuv <OUTPUT> <matrix> [range]` names
+// it for an output's background by hand.
+enum class eOmarchyAmbientYUVMatrix : uint8_t { BT601, BT709, BT2020 };
+enum class eOmarchyAmbientYUVRange : uint8_t { NARROW, FULL };
 
 constexpr eOmarchyAmbientYUVMatrix omarchyAmbientYUVMatrix(int width, int height) {
   return height >= 720 || width >= 1280 ? eOmarchyAmbientYUVMatrix::BT709 : eOmarchyAmbientYUVMatrix::BT601;
@@ -117,7 +123,7 @@ constexpr eOmarchyAmbientYUVMatrix omarchyAmbientYUVMatrix(int width, int height
 inline constexpr int32_t OMARCHY_AMBIENT_EGL_NONE = 0x3038, OMARCHY_AMBIENT_EGL_TRUE = 1, OMARCHY_AMBIENT_EGL_HEIGHT = 0x3056, OMARCHY_AMBIENT_EGL_WIDTH = 0x3057,
                          OMARCHY_AMBIENT_EGL_IMAGE_PRESERVED = 0x30D2, OMARCHY_AMBIENT_EGL_LINUX_DRM_FOURCC = 0x3271, OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT = 0x327B,
                          OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT = 0x327C, OMARCHY_AMBIENT_EGL_ITU_REC601 = 0x327F, OMARCHY_AMBIENT_EGL_ITU_REC709 = 0x3280,
-                         OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE = 0x3283;
+                         OMARCHY_AMBIENT_EGL_ITU_REC2020 = 0x3281, OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE = 0x3282, OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE = 0x3283;
 // Per plane: fd, offset, pitch, modifier low and high.
 inline constexpr int32_t OMARCHY_AMBIENT_EGL_PLANE[4][5] = {
     {0x3272, 0x3273, 0x3274, 0x3443, 0x3444}, {0x3275, 0x3276, 0x3277, 0x3445, 0x3446}, {0x3278, 0x3279, 0x327A, 0x3447, 0x3448}, {0x3440, 0x3441, 0x3442, 0x3449, 0x344A}};
@@ -129,8 +135,100 @@ struct SOmarchyAmbientYUVHint {
   constexpr bool operator==(const SOmarchyAmbientYUVHint &) const = default;
 };
 
-constexpr SOmarchyAmbientYUVHint omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix matrix) {
-  return {matrix == eOmarchyAmbientYUVMatrix::BT709 ? OMARCHY_AMBIENT_EGL_ITU_REC709 : OMARCHY_AMBIENT_EGL_ITU_REC601, OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE};
+constexpr SOmarchyAmbientYUVHint omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix matrix, eOmarchyAmbientYUVRange range = eOmarchyAmbientYUVRange::NARROW) {
+  return {matrix == eOmarchyAmbientYUVMatrix::BT2020  ? OMARCHY_AMBIENT_EGL_ITU_REC2020 :
+          matrix == eOmarchyAmbientYUVMatrix::BT709 ? OMARCHY_AMBIENT_EGL_ITU_REC709 :
+                                                      OMARCHY_AMBIENT_EGL_ITU_REC601,
+          range == eOmarchyAmbientYUVRange::FULL ? OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE : OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE};
+}
+
+// What `hyprctl ambient yuv` set for an output: either half may be left to
+// the rule above (auto).
+struct SOmarchyAmbientYUVOverride {
+  std::optional<eOmarchyAmbientYUVMatrix> matrix;
+  std::optional<eOmarchyAmbientYUVRange> range;
+  constexpr bool operator==(const SOmarchyAmbientYUVOverride &) const = default;
+  constexpr bool empty() const { return !matrix && !range; }
+};
+
+// The hint of a frame of this size on an output with this override: what was
+// named by hand, the size's matrix and narrow range for the rest.
+constexpr SOmarchyAmbientYUVHint omarchyAmbientYUVHintFor(int width, int height, const SOmarchyAmbientYUVOverride &over = {}) {
+  return omarchyAmbientYUVHint(over.matrix.value_or(omarchyAmbientYUVMatrix(width, height)), over.range.value_or(eOmarchyAmbientYUVRange::NARROW));
+}
+
+constexpr eOmarchyAmbientYUVMatrix omarchyAmbientYUVHintMatrix(const SOmarchyAmbientYUVHint &hint) {
+  return hint.colorSpace == OMARCHY_AMBIENT_EGL_ITU_REC2020 ? eOmarchyAmbientYUVMatrix::BT2020 :
+         hint.colorSpace == OMARCHY_AMBIENT_EGL_ITU_REC709  ? eOmarchyAmbientYUVMatrix::BT709 :
+                                                              eOmarchyAmbientYUVMatrix::BT601;
+}
+
+constexpr std::string_view omarchyAmbientYUVMatrixName(const std::optional<eOmarchyAmbientYUVMatrix> &matrix) {
+  if (!matrix)
+    return "auto";
+  return *matrix == eOmarchyAmbientYUVMatrix::BT2020 ? "bt2020" : *matrix == eOmarchyAmbientYUVMatrix::BT709 ? "bt709" : "bt601";
+}
+
+constexpr std::string_view omarchyAmbientYUVRangeName(const std::optional<eOmarchyAmbientYUVRange> &range) {
+  if (!range)
+    return "auto";
+  return *range == eOmarchyAmbientYUVRange::FULL ? "full" : "narrow";
+}
+
+// hyprctl ambient yuv [<OUTPUT> <matrix> [range]]. No argument lists what is
+// set. <OUTPUT> is an output's name or * for every output without one of its
+// own; <matrix> is bt601, bt709, bt2020 or auto; [range] is narrow, full or
+// auto (auto when left out). `auto auto` forgets the output's override.
+// Anything else is refused: a typo must not pass for auto.
+struct SOmarchyAmbientYUVCommand {
+  bool list = false;
+  std::string_view output;
+  SOmarchyAmbientYUVOverride over;
+};
+
+constexpr std::string_view OMARCHY_AMBIENT_YUV_PREFIX = "ambient yuv";
+
+constexpr std::optional<SOmarchyAmbientYUVCommand> omarchyAmbientParseYUV(std::string_view command) {
+  if (!command.starts_with(OMARCHY_AMBIENT_YUV_PREFIX))
+    return std::nullopt;
+  command.remove_prefix(OMARCHY_AMBIENT_YUV_PREFIX.size());
+  if (!command.empty() && command.front() != ' ' && command.front() != '\t' && command.front() != '\n')
+    return std::nullopt; // "ambient yuvx"
+  std::array<std::string_view, 3> words;
+  size_t count = 0;
+  while (true) {
+    while (!command.empty() && (command.front() == ' ' || command.front() == '\t' || command.front() == '\n'))
+      command.remove_prefix(1);
+    if (command.empty())
+      break;
+    if (count == words.size())
+      return std::nullopt;
+    const auto end = command.find_first_of(" \t\n");
+    words[count++] = command.substr(0, end);
+    command.remove_prefix(end == std::string_view::npos ? command.size() : end);
+  }
+  if (count == 0)
+    return SOmarchyAmbientYUVCommand{.list = true, .output = {}, .over = {}};
+  if (count < 2)
+    return std::nullopt;
+  SOmarchyAmbientYUVCommand out{.list = false, .output = words[0], .over = {}};
+  if (words[1] == "bt601")
+    out.over.matrix = eOmarchyAmbientYUVMatrix::BT601;
+  else if (words[1] == "bt709")
+    out.over.matrix = eOmarchyAmbientYUVMatrix::BT709;
+  else if (words[1] == "bt2020")
+    out.over.matrix = eOmarchyAmbientYUVMatrix::BT2020;
+  else if (words[1] != "auto")
+    return std::nullopt;
+  if (count == 3) {
+    if (words[2] == "narrow")
+      out.over.range = eOmarchyAmbientYUVRange::NARROW;
+    else if (words[2] == "full")
+      out.over.range = eOmarchyAmbientYUVRange::FULL;
+    else if (words[2] != "auto")
+      return std::nullopt;
+  }
+  return out;
 }
 
 // A dmabuf as the import needs it, apart from Aquamarine's type.
@@ -153,7 +251,7 @@ using OmarchyAmbientEGLAttribs = std::array<int32_t, 64>;
 // has EGL_EXT_image_dma_buf_import_modifiers; a buffer without a modifier
 // names none either way. One plane (YUYV), two (NV12, 10-bit P010 with the
 // same layout in 16-bit samples) and three (YUV420) all go the same way.
-constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, bool modifiers, eOmarchyAmbientYUVMatrix matrix, OmarchyAmbientEGLAttribs &out) {
+constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, bool modifiers, const SOmarchyAmbientYUVHint &hint, OmarchyAmbientEGLAttribs &out) {
   if (buffer.width <= 0 || buffer.height <= 0 || buffer.planes <= 0 || buffer.planes > 4)
     return 0;
   for (int plane = 0; plane < buffer.planes; plane++) {
@@ -183,7 +281,6 @@ constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, b
       out[i++] = int32_t(uint32_t(buffer.modifier >> 32));
     }
   }
-  const auto hint = omarchyAmbientYUVHint(matrix);
   out[i++] = OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT;
   out[i++] = hint.colorSpace;
   out[i++] = OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT;
@@ -192,6 +289,10 @@ constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, b
   out[i++] = OMARCHY_AMBIENT_EGL_TRUE;
   out[i++] = OMARCHY_AMBIENT_EGL_NONE;
   return i;
+}
+
+constexpr size_t omarchyAmbientYUVAttribs(const SOmarchyAmbientDmabuf &buffer, bool modifiers, eOmarchyAmbientYUVMatrix matrix, OmarchyAmbientEGLAttribs &out) {
+  return omarchyAmbientYUVAttribs(buffer, modifiers, omarchyAmbientYUVHint(matrix), out);
 }
 
 // What the plugin knows of a texture the background just committed.
@@ -236,12 +337,16 @@ struct SOmarchyAmbientGateInput {
   bool enabled = true;           // plugin:ambient:scene_gate
   bool force = false;            // hyprctl ambient: always the truth, now
   bool valid = false;            // the cache holds a walked scene
-  uint64_t generation = 0;       // bumped by Hyprland's window/layer/workspace/monitor/config/input events
+  uint64_t generation = 0;       // bumped by Hyprland's window/layer/workspace/monitor/config/gesture events
   uint64_t walkedGeneration = 0; // the generation the cached scene was walked at
   bool keyChanged = false;       // output box, scale, mode or a setting the walk reads changed
   bool moving = false;           // a geometry animation in flight, or a window being dragged
   OmarchyAmbientClock::duration sinceWalk{};
   OmarchyAmbientClock::duration revalidate{}; // what no event announces is caught within this
+  // A key or a mouse button went down since the cached scene was walked, and
+  // how long a walk waits after the last one while that is so (see below).
+  bool inputPending = false;
+  OmarchyAmbientClock::duration inputWait{};
 };
 
 // The catch-all backs off. It starts at 100 ms; every revalidation that walks
@@ -273,21 +378,147 @@ constexpr OmarchyAmbientClock::duration omarchyAmbientRevalidateNext(const SOmar
   return omarchyAmbientRevalidateClamp(current * 2);
 }
 
+// Keys and mouse buttons. A key may run a bind and a button may start a drag,
+// and what either does to the windows reaches the plugin through an event or
+// an animation nearly every time. So input announces nothing by itself: it
+// used to bump the generation, which walked the whole scene on the next
+// frame after every key typed and put the catch-all back to 100 ms each
+// time. Now input only asks for a revalidation soon: the first look at least
+// `inputWait` after the last walk walks, and counts as a revalidation.
+//
+// The wait backs off like the catch-all: 100 ms at first, doubling with each
+// such walk that finds the scene unchanged, up to 1 s, so typing a paragraph
+// costs a walk a second instead of one a key. It is back to 100 ms when a
+// walk finds a change, when anything is announced, after two seconds without
+// input, and when a key goes down with Ctrl, Alt or Super held (a bind,
+// most likely).
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_INPUT_WAIT_MIN = std::chrono::milliseconds(100);
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_INPUT_WAIT_MAX = std::chrono::milliseconds(1000);
+inline constexpr OmarchyAmbientClock::duration OMARCHY_AMBIENT_INPUT_QUIET = std::chrono::milliseconds(2000);
+
+constexpr OmarchyAmbientClock::duration omarchyAmbientInputWaitClamp(OmarchyAmbientClock::duration wait) {
+  return std::clamp(wait, OMARCHY_AMBIENT_INPUT_WAIT_MIN, OMARCHY_AMBIENT_INPUT_WAIT_MAX);
+}
+
+// The wait a look runs under: the cached one, or the shortest again once the
+// input stopped for OMARCHY_AMBIENT_INPUT_QUIET.
+constexpr OmarchyAmbientClock::duration omarchyAmbientInputWait(OmarchyAmbientClock::duration cached, bool pending, OmarchyAmbientClock::duration sinceInput) {
+  return !pending && sinceInput >= OMARCHY_AMBIENT_INPUT_QUIET ? OMARCHY_AMBIENT_INPUT_WAIT_MIN : omarchyAmbientInputWaitClamp(cached);
+}
+
+// The wait after a walk, like omarchyAmbientRevalidateNext.
+constexpr OmarchyAmbientClock::duration omarchyAmbientInputWaitNext(const SOmarchyAmbientGateInput &in, bool sceneChanged) {
+  const bool announced = !in.valid || in.generation != in.walkedGeneration || in.keyChanged || in.moving;
+  if (announced || sceneChanged)
+    return OMARCHY_AMBIENT_INPUT_WAIT_MIN;
+  const auto current = omarchyAmbientInputWaitClamp(in.inputWait);
+  if (!in.inputPending || in.sinceWalk < current)
+    return current;
+  return omarchyAmbientInputWaitClamp(current * 2);
+}
+
+// Is a key going down with these modifiers held likely a bind? Hyprland's
+// modifier bits (HL_MODIFIER_*): shift 1, caps 2, ctrl 4, alt 8, super 64.
+inline constexpr uint32_t OMARCHY_AMBIENT_MOD_CTRL = 1 << 2, OMARCHY_AMBIENT_MOD_ALT = 1 << 3, OMARCHY_AMBIENT_MOD_SUPER = 1 << 6;
+
+constexpr bool omarchyAmbientKeyMayBind(uint32_t mods) {
+  return (mods & (OMARCHY_AMBIENT_MOD_CTRL | OMARCHY_AMBIENT_MOD_ALT | OMARCHY_AMBIENT_MOD_SUPER)) != 0;
+}
+
 // Why a look walks: CHANGE when something says the scene may have changed (an
 // event, a changed key, an animation, the gate off or a forced look),
 // REVALIDATE when only the periodic catch-all for what no event announces is
-// due, NONE when the last walk is reused. hyprctl ambient caps counts every
-// walk in scene_walks and the REVALIDATE ones again in scene_revalidated.
+// due (or the sooner one input asked for), NONE when the last walk is reused.
+// hyprctl ambient caps counts every walk in scene_walks and the REVALIDATE
+// ones again in scene_revalidated (those input asked for in scene_input_walks
+// too).
 enum class eOmarchyAmbientWalk : uint8_t { NONE, CHANGE, REVALIDATE };
 
 constexpr eOmarchyAmbientWalk omarchyAmbientWalkReason(const SOmarchyAmbientGateInput &in) {
   if (!in.enabled || in.force || !in.valid || in.generation != in.walkedGeneration || in.keyChanged || in.moving)
     return eOmarchyAmbientWalk::CHANGE;
-  return in.sinceWalk >= in.revalidate ? eOmarchyAmbientWalk::REVALIDATE : eOmarchyAmbientWalk::NONE;
+  const auto wait = in.inputPending ? std::min(in.revalidate, omarchyAmbientInputWaitClamp(in.inputWait)) : in.revalidate;
+  return in.sinceWalk >= wait ? eOmarchyAmbientWalk::REVALIDATE : eOmarchyAmbientWalk::NONE;
+}
+
+// Was that revalidation the one input asked for, ahead of the catch-all's?
+constexpr bool omarchyAmbientWalkForInput(const SOmarchyAmbientGateInput &in) {
+  return omarchyAmbientWalkReason(in) == eOmarchyAmbientWalk::REVALIDATE && in.inputPending && in.sinceWalk < in.revalidate;
 }
 
 constexpr bool omarchyAmbientMustWalk(const SOmarchyAmbientGateInput &in) {
   return omarchyAmbientWalkReason(in) != eOmarchyAmbientWalk::NONE;
+}
+
+// ---------------------------------------------------------------------------
+// The pointer and the output. A scene follows the pointer only while it is on
+// its own output: with the pointer on another one the background is at rest
+// (hyprctl -j ambient says "pointer_on_output":false, and Ambient's clients
+// drop to their rest rate), and so is the blur behind its translucent
+// surfaces, exactly as when the pointer is over a window.
+constexpr bool omarchyAmbientBlurRest(bool cursorOverWindow, bool pointerOnOutput) { return cursorOverWindow || !pointerOnOutput; }
+
+// The rate the blur behind translucent surfaces is recomputed at: blur_fps,
+// or blur_fps_rest at rest when that is set and lower. 0: every frame.
+constexpr int64_t omarchyAmbientBlurFps(int64_t fps, int64_t restFps, bool rest) {
+  if (fps <= 0)
+    return 0;
+  return rest && restFps > 0 && restFps < fps ? restFps : fps;
+}
+
+// What ambient_rects last said of the pointer, and what a look finds now:
+// is it the same, and if not, is the scene waking up (the pointer came to the
+// output or left a window), which goes out at once?
+struct SOmarchyAmbientPointerState {
+  bool cursorOverWindow = false, pointerOnOutput = false;
+  constexpr bool operator==(const SOmarchyAmbientPointerState &) const = default;
+};
+
+constexpr bool omarchyAmbientPointerWoke(const SOmarchyAmbientPointerState &sent, const SOmarchyAmbientPointerState &now) {
+  return (sent.cursorOverWindow && !now.cursorOverWindow) || (!sent.pointerOnOutput && now.pointerOnOutput);
+}
+
+// May a pointer motion skip this output without a look at its windows? Yes
+// while the pointer stays off it and was over no window of it.
+constexpr bool omarchyAmbientPointerSkip(const SOmarchyAmbientPointerState &sent, bool onOutputNow) {
+  return !onOutputNow && !sent.pointerOnOutput && !sent.cursorOverWindow;
+}
+
+// ---------------------------------------------------------------------------
+// The size CLayerSurface::onCommit gives a layer from the surface it just
+// committed. A commit that leaves the layer this size is no resize, and only
+// then is its damage clipped. Hyprland 0.57's CWLSurfaceResource already
+// puts a wp_viewport destination in the surface's size, so a background that
+// draws fewer pixels than its output shows and scales them up (Ambient's SVG
+// renderer under its pixel budget, a 1080p video on a 4K output) has the
+// logical size here whatever its buffer's size and scale: a viewported
+// buffer is clipped like any other.
+struct SOmarchyAmbientSize {
+  double w = 0, h = 0;
+  constexpr bool operator==(const SOmarchyAmbientSize &) const = default;
+};
+
+constexpr SOmarchyAmbientSize omarchyAmbientCommitSize(const SOmarchyAmbientSize &surface, int bufferScale, double monitorScale, bool hasDestination,
+                                                       const SOmarchyAmbientSize &destination) {
+  return bufferScale == 1 && monitorScale != 1.0 && hasDestination ? destination : surface;
+}
+
+// The surface's size as CWLSurfaceResource computes it at commit: the
+// destination of its viewport when it has one, else its source rectangle,
+// else the buffer over its scale. Kept here to check the above against what
+// Ambient's clients commit.
+constexpr SOmarchyAmbientSize omarchyAmbientSurfaceSize(const SOmarchyAmbientSize &buffer, int bufferScale, bool hasDestination, const SOmarchyAmbientSize &destination,
+                                                        bool hasSource = false, const SOmarchyAmbientSize &source = {}) {
+  if (hasDestination)
+    return destination;
+  if (hasSource)
+    return source;
+  const double scale = bufferScale > 0 ? double(bufferScale) : 1.0;
+  return {buffer.w / scale, buffer.h / scale};
+}
+
+constexpr bool omarchyAmbientCommitKeepsSize(const SOmarchyAmbientSize &commit, const SOmarchyAmbientSize &layer) {
+  return layer.w > 0 && layer.h > 0 && commit == layer;
 }
 
 // The fast path of clip_damage: with no opaque window over the output, what
@@ -297,6 +528,10 @@ struct SOmarchyAmbientBox {
   double x = 0, y = 0, w = 0, h = 0;
   constexpr bool operator==(const SOmarchyAmbientBox &) const = default;
 };
+
+constexpr bool omarchyAmbientPointInBox(double x, double y, const SOmarchyAmbientBox &box) {
+  return x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+}
 
 constexpr bool omarchyAmbientBoxInside(const SOmarchyAmbientBox &inner, const SOmarchyAmbientBox &outer) {
   return inner.w > 0 && inner.h > 0 && inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w &&

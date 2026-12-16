@@ -124,6 +124,7 @@
 #include <chrono>
 #include <limits>
 #include <cmath>
+#include <map>
 #include <format>
 #include <memory>
 #include <optional>
@@ -164,6 +165,7 @@ struct SOmarchyAmbientView {
   CRegion glass;        // what layers above the windows blur live (glass_hold_fps)
   bool occluded = false; // some opaque window hides part of the output
   bool cursorOverWindow = false;
+  bool pointerOnOutput = false; // the pointer is on this output, not another one
   uint64_t version = 0; // changes whenever the regions do
 };
 
@@ -217,6 +219,8 @@ struct SOmarchyAmbientLookCache {
   // How long the next walk waits for what no event announces: 100 ms after a
   // change, doubling with each walk that finds the scene unchanged.
   OmarchyAmbientClock::duration revalidate = OMARCHY_AMBIENT_REVALIDATE_MIN;
+  // And how long one waits after the last while keys or buttons go down.
+  OmarchyAmbientClock::duration inputWait = OMARCHY_AMBIENT_INPUT_WAIT_MIN;
   SOmarchyAmbientGateKey key;
   SOmarchyAmbientBlurRadiusCache blurRadius;
   // The clip of the commits on this output, with and without the glass hold.
@@ -229,6 +233,7 @@ struct SOmarchyAmbientRectsReport {
   CRegion unoccluded;
   uint64_t version = 0;
   bool cursorOverWindow = false;
+  bool pointerOnOutput = false;
   bool pending = false;
   OmarchyAmbientClock::time_point due;
 };
@@ -298,7 +303,7 @@ struct SOmarchyAmbientCommit {
   // output, and only when this version is not the one it last saw.
   bool reachKnown = false;
   uint64_t reachVersion = 0;
-  bool cursorOverWindow = false;
+  bool blurRest = false; // the pointer is over a window or on another output
 };
 
 // Whether GL_TEXTURE_EXTERNAL_OES works here, asked once a renderer exists.
@@ -306,10 +311,19 @@ enum class eOmarchyAmbientProbe : uint8_t { UNKNOWN, YES, NO };
 
 // What the plugin did, for hyprctl ambient caps and the tests.
 struct SOmarchyAmbientStats {
-  uint64_t sceneWalks = 0, sceneCached = 0, sceneRechecked = 0, sceneRevalidated = 0;
+  uint64_t sceneWalks = 0, sceneCached = 0, sceneRechecked = 0, sceneRevalidated = 0, sceneInputWalks = 0, inputEvents = 0;
   uint64_t clipFast = 0, clipOccluded = 0, clipRebuilt = 0;
   uint64_t glassHeld = 0, glassReleased = 0;
-  uint64_t yuvRebound = 0, yuvBt709 = 0, yuvBt601 = 0, yuvFailed = 0, yuvRefreshed = 0;
+  uint64_t yuvRebound = 0, yuvBt709 = 0, yuvBt601 = 0, yuvBt2020 = 0, yuvFullRange = 0, yuvFailed = 0, yuvRefreshed = 0, yuvRehinted = 0;
+};
+
+// The hint an external texture's image was imported with, and the override
+// epoch it was last checked at.
+struct SOmarchyAmbientYUVTexture {
+  WP<Render::ITexture> texture;
+  SOmarchyAmbientYUVHint hint;
+  bool hinted = false; // false: Hyprland's own image, the driver's matrix
+  uint64_t epoch = 0;
 };
 
 struct SOmarchyAmbientGlobal {
@@ -333,6 +347,7 @@ struct SOmarchyAmbientGlobal {
   SP<IPC::Socket1::SCommand> command;
   SP<IPC::Socket1::SCommand> capsCommand;
   SP<IPC::Socket1::SCommand> keywordCommand;
+  SP<IPC::Socket1::SCommand> yuvCommand;
   SP<CEventLoopTimer> timer;      // once a second while a background exists
   SP<CEventLoopTimer> rectsTimer; // ambient_rects debounce
   SP<CEventLoopTimer> blurTimer;  // blur owed after commits stop
@@ -347,6 +362,9 @@ struct SOmarchyAmbientGlobal {
   // Bumped by every Hyprland event after which a window, bar or workspace may
   // sit elsewhere; a look whose cache was walked at another value walks again.
   uint64_t sceneGeneration = 1;
+  // When a key or a mouse button last went down: a revalidation soon, not a
+  // walk at once (logic.hpp).
+  OmarchyAmbientClock::time_point inputAt{};
   // Animations that move no box and change no opacity (border colours and
   // angles, shadow and glow, dimming, zoom): in flight, they keep no look
   // walking. Refreshed with the config.
@@ -363,6 +381,11 @@ struct SOmarchyAmbientGlobal {
   // (yuv_reattach = -1). Read with the external probe.
   bool glNvidia = false;
   std::vector<WP<Render::ITexture>> yuvFailed; // textures a rebind failed on, never tried again
+  // hyprctl ambient yuv: by output name, "*" for the rest. The epoch counts
+  // its changes; 0 until the first, and nothing is looked up per commit then.
+  std::map<std::string, SOmarchyAmbientYUVOverride, std::less<>> yuvOverrides;
+  uint64_t yuvEpoch = 0;
+  std::vector<SOmarchyAmbientYUVTexture> yuvTextures;
   SOmarchyAmbientStats stats;
 };
 
@@ -746,6 +769,7 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
       view.state = mode;
     }
     view.cursorOverWindow = live && cursorOverWindow;
+    view.pointerOnOutput = live && omarchyAmbientPointInBox(at.x, at.y, omarchyAmbientBoxOf(output));
     return view;
   };
 
@@ -757,7 +781,10 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
                                 .keyChanged = !(cache.key == key),
                                 .moving = false,
                                 .sinceWalk = now - cache.walkedAt,
-                                .revalidate = cache.revalidate};
+                                .revalidate = cache.revalidate,
+                                .inputPending = cache.valid && cache.walkedAt < g.inputAt,
+                                .inputWait = cache.inputWait};
+  gate.inputWait = cache.inputWait = omarchyAmbientInputWait(cache.inputWait, gate.inputPending, now - g.inputAt);
   // The animations are looked into only when no change already asks for a
   // walk; a revalidation looks too, so a walk an animation asks for is never
   // counted as one.
@@ -788,6 +815,8 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
   g.stats.sceneWalks++;
   if (reason == eOmarchyAmbientWalk::REVALIDATE)
     g.stats.sceneRevalidated++;
+  if (omarchyAmbientWalkForInput(gate))
+    g.stats.sceneInputWalks++;
   cache.walkedGeneration = g.sceneGeneration;
   cache.walkedAt = now;
   cache.key = key;
@@ -888,6 +917,7 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
   const bool changed = !cache.valid || !omarchyAmbientSameScene(cache.scene, scene);
   // A walk that found nothing new waits twice as long for the next one.
   cache.revalidate = omarchyAmbientRevalidateNext(gate, changed);
+  cache.inputWait = omarchyAmbientInputWaitNext(gate, changed);
   if (changed) {
     std::swap(cache.scene, cache.next);
     const auto &walked = cache.scene;
@@ -931,27 +961,29 @@ static void omarchyAmbientArmIn(const SP<CEventLoopTimer> &timer, OmarchyAmbient
   timer->updateTimeout(std::chrono::duration_cast<std::chrono::nanoseconds>(delay));
 }
 
-// ambient_rects: what no opaque window hides and whether the pointer is over
-// a window. Growth goes out at once, so a client can repaint what was just
-// uncovered on the next frame; shrinking waits out a short debounce, so an
-// animation does not flood socket2.
+// ambient_rects: what no opaque window hides, whether the pointer is over a
+// window and whether it is on this output at all. Growth goes out at once (so
+// does the pointer coming to the output or leaving a window), so a client can
+// repaint what was just uncovered on the next frame; shrinking waits out a
+// short debounce, so an animation does not flood socket2.
 static void omarchyAmbientReportRects(const PHLMONITOR &monitor, const SOmarchyAmbientView &view) {
   auto &g = *g_pOmarchyAmbient;
   const auto now = OmarchyAmbientClock::now();
   auto [it, fresh] = g.rectsReported.try_emplace(monitor->m_name);
   auto &sent = it->second;
-  const bool same = !fresh && sent.cursorOverWindow == view.cursorOverWindow &&
-                    (sent.version == view.version || omarchyAmbientSameRegion(sent.unoccluded, view.unoccluded));
+  const SOmarchyAmbientPointerState before{sent.cursorOverWindow, sent.pointerOnOutput}, after{view.cursorOverWindow, view.pointerOnOutput};
+  const bool same = !fresh && before == after && (sent.version == view.version || omarchyAmbientSameRegion(sent.unoccluded, view.unoccluded));
   if (same) {
     sent.version = view.version;
     sent.pending = false;
     return;
   }
-  const bool grew = fresh || (sent.cursorOverWindow && !view.cursorOverWindow) || !view.unoccluded.copy().subtract(sent.unoccluded).empty();
+  const bool grew = fresh || omarchyAmbientPointerWoke(before, after) || !view.unoccluded.copy().subtract(sent.unoccluded).empty();
   if (grew || (sent.pending && now >= sent.due)) {
     sent.unoccluded = view.unoccluded;
     sent.version = view.version;
     sent.cursorOverWindow = view.cursorOverWindow;
+    sent.pointerOnOutput = view.pointerOnOutput;
     sent.pending = false;
     IPC::Socket2::sock()->postEvent({"ambient_rects", monitor->m_name});
     return;
@@ -1072,10 +1104,11 @@ static IPC::Socket1::SResponse omarchyAmbientCommand(const IPC::Socket1::SReques
     const auto name = omarchyAmbientStateName(view.state);
     if (json) {
       out += std::format("{}{{\"name\":{},\"state\":\"{}\",\"visible\":{:.2f},\"ambient\":{},\"output_box\":[{},{},{},{}],\"visible_rects\":{},"
-                         "\"opaque_visible_rects\":{},\"cursor_over_window\":{}}}",
+                         "\"opaque_visible_rects\":{},\"cursor_over_window\":{},\"pointer_on_output\":{}}}",
                          first ? "" : ",", omarchyAmbientJsonString(monitor->m_name), name, view.visible, omarchyAmbientWatched(monitor),
                          std::lround(view.output.x), std::lround(view.output.y), std::lround(view.output.w), std::lround(view.output.h),
-                         omarchyAmbientJsonRects(view.bare, view.output), omarchyAmbientJsonRects(view.unoccluded, view.output), view.cursorOverWindow);
+                         omarchyAmbientJsonRects(view.bare, view.output), omarchyAmbientJsonRects(view.unoccluded, view.output), view.cursorOverWindow,
+                         view.pointerOnOutput);
     } else {
       out += std::format("{} {} {:.2f}\n", monitor->m_name, name, view.visible);
     }
@@ -1156,6 +1189,9 @@ static_assert(OMARCHY_AMBIENT_EGL_NONE == EGL_NONE && OMARCHY_AMBIENT_EGL_TRUE =
 static_assert(OMARCHY_AMBIENT_EGL_IMAGE_PRESERVED == EGL_IMAGE_PRESERVED_KHR && OMARCHY_AMBIENT_EGL_LINUX_DRM_FOURCC == EGL_LINUX_DRM_FOURCC_EXT);
 static_assert(OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT == EGL_YUV_COLOR_SPACE_HINT_EXT && OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT == EGL_SAMPLE_RANGE_HINT_EXT);
 static_assert(OMARCHY_AMBIENT_EGL_ITU_REC601 == EGL_ITU_REC601_EXT && OMARCHY_AMBIENT_EGL_ITU_REC709 == EGL_ITU_REC709_EXT && OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE == EGL_YUV_NARROW_RANGE_EXT);
+static_assert(OMARCHY_AMBIENT_EGL_ITU_REC2020 == EGL_ITU_REC2020_EXT && OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE == EGL_YUV_FULL_RANGE_EXT);
+static_assert(OMARCHY_AMBIENT_MOD_CTRL == static_cast<uint32_t>(Input::HL_MODIFIER_CTRL) && OMARCHY_AMBIENT_MOD_ALT == static_cast<uint32_t>(Input::HL_MODIFIER_ALT) &&
+              OMARCHY_AMBIENT_MOD_SUPER == static_cast<uint32_t>(Input::HL_MODIFIER_META));
 static_assert(OMARCHY_AMBIENT_EGL_PLANE[0][0] == EGL_DMA_BUF_PLANE0_FD_EXT && OMARCHY_AMBIENT_EGL_PLANE[0][1] == EGL_DMA_BUF_PLANE0_OFFSET_EXT &&
               OMARCHY_AMBIENT_EGL_PLANE[0][2] == EGL_DMA_BUF_PLANE0_PITCH_EXT && OMARCHY_AMBIENT_EGL_PLANE[0][3] == EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT &&
               OMARCHY_AMBIENT_EGL_PLANE[0][4] == EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT);
@@ -1169,11 +1205,12 @@ static_assert(OMARCHY_AMBIENT_EGL_PLANE[3][0] == EGL_DMA_BUF_PLANE3_FD_EXT && OM
               OMARCHY_AMBIENT_EGL_PLANE[3][2] == EGL_DMA_BUF_PLANE3_PITCH_EXT && OMARCHY_AMBIENT_EGL_PLANE[3][3] == EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT &&
               OMARCHY_AMBIENT_EGL_PLANE[3][4] == EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT);
 
-// The same dmabuf imported again with its matrix and narrow range named
-// (BT.709 or BT.601, see omarchyAmbientYUVMatrix); none when the driver says
-// no, and the image Hyprland made stands. Any YUV layout goes through it:
-// NV12, 10-bit P010 (two planes of 16-bit samples), three-plane YUV420.
-static void *omarchyAmbientImportYUV(const Aquamarine::SDMABUFAttrs &attrs, eOmarchyAmbientYUVMatrix matrix) {
+// The same dmabuf imported again with its matrix and range named (BT.709 or
+// BT.601 by its size, narrow range, or what hyprctl ambient yuv set for the
+// output; see omarchyAmbientYUVHintFor); none when the driver says no, and
+// the image Hyprland made stands. Any YUV layout goes through it: NV12,
+// 10-bit P010 (two planes of 16-bit samples), three-plane YUV420.
+static void *omarchyAmbientImportYUV(const Aquamarine::SDMABUFAttrs &attrs, const SOmarchyAmbientYUVHint &hint) {
   const auto &gl = Render::GL::g_pHyprOpenGL;
   if (!gl->m_exts.EXT_image_dma_buf_import)
     return nullptr;
@@ -1186,7 +1223,7 @@ static void *omarchyAmbientImportYUV(const Aquamarine::SDMABUFAttrs &attrs, eOma
                                      .strides = attrs.strides,
                                      .modifier = attrs.modifier};
   OmarchyAmbientEGLAttribs attribs{};
-  if (!omarchyAmbientYUVAttribs(buffer, gl->m_exts.EXT_image_dma_buf_import_modifiers, matrix, attribs))
+  if (!omarchyAmbientYUVAttribs(buffer, gl->m_exts.EXT_image_dma_buf_import_modifiers, hint, attribs))
     return nullptr;
   const auto image = gl->m_proc.eglCreateImageKHR(gl->m_eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
   return image == EGL_NO_IMAGE_KHR ? nullptr : image;
@@ -1243,6 +1280,93 @@ static void omarchyAmbientRefreshYUV(const SP<CWLSurfaceResource> &surface, cons
   g_pOmarchyAmbient->stats.yuvRefreshed++;
 }
 
+// What hyprctl ambient yuv set for an output: its own, else "*", else none.
+static SOmarchyAmbientYUVOverride omarchyAmbientYUVOverrideFor(const PHLLS &layer) {
+  const auto &overrides = g_pOmarchyAmbient->yuvOverrides;
+  if (overrides.empty())
+    return {};
+  const auto monitor = layer->m_monitor.lock();
+  if (monitor) {
+    if (const auto it = overrides.find(monitor->m_name); it != overrides.end())
+      return it->second;
+  }
+  const auto it = overrides.find(std::string_view{"*"});
+  return it == overrides.end() ? SOmarchyAmbientYUVOverride{} : it->second;
+}
+
+static void omarchyAmbientCountYUVHint(const SOmarchyAmbientYUVHint &hint) {
+  auto &stats = g_pOmarchyAmbient->stats;
+  switch (omarchyAmbientYUVHintMatrix(hint)) {
+  case eOmarchyAmbientYUVMatrix::BT2020: stats.yuvBt2020++; break;
+  case eOmarchyAmbientYUVMatrix::BT709: stats.yuvBt709++; break;
+  case eOmarchyAmbientYUVMatrix::BT601: stats.yuvBt601++; break;
+  }
+  if (hint.range == OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE)
+    stats.yuvFullRange++;
+}
+
+static SOmarchyAmbientYUVTexture &omarchyAmbientYUVRecord(const SP<Render::ITexture> &tex) {
+  auto &records = g_pOmarchyAmbient->yuvTextures;
+  std::erase_if(records, [](const auto &record) { return record.texture.expired(); });
+  for (auto &record : records) {
+    if (record.texture.lock() == tex)
+      return record;
+  }
+  auto &record = records.emplace_back();
+  record.texture = tex;
+  return record;
+}
+
+// hyprctl ambient yuv changed what an output's frames are read as. A texture
+// already on the external target keeps its GL name: its buffer is imported
+// again with the new hint and attached to that name, and the image it had is
+// destroyed once the new one is attached. Checked once per texture and
+// epoch; a failed import leaves the texture as it was.
+static void omarchyAmbientRehintYUV(const PHLLS &layer, const SP<CWLSurfaceResource> &surface, const SP<Render::ITexture> &tex) {
+  auto &g = *g_pOmarchyAmbient;
+  auto &record = omarchyAmbientYUVRecord(tex);
+  if (record.epoch == g.yuvEpoch)
+    return;
+  record.epoch = g.yuvEpoch;
+  const auto wanted = omarchyAmbientYUVHintFor(int(tex->m_size.x), int(tex->m_size.y), omarchyAmbientYUVOverrideFor(layer));
+  if (record.hinted && record.hint == wanted)
+    return;
+  const auto &gl = Render::GL::g_pHyprOpenGL;
+  const auto &buffer = surface->m_current.buffer;
+  if (!gl || !buffer || buffer->m_texture != tex || !tex->m_texID)
+    return;
+  auto *glTex = static_cast<Render::GL::CGLTexture *>(tex.get());
+  auto &image = glTex->*omarchyAmbientMember(SOmarchyAmbientTexImage{});
+  if (!image || glTex->*omarchyAmbientMember(SOmarchyAmbientTexTarget{}) != GL_TEXTURE_EXTERNAL_OES)
+    return;
+  const auto attrs = buffer->dmabuf();
+  if (!attrs.success || attrs.format != tex->m_drmFormat)
+    return;
+  gl->makeEGLCurrent();
+  void *hinted = omarchyAmbientImportYUV(attrs, wanted);
+  if (!hinted)
+    return;
+  for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++)
+    ;
+  glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex->m_texID);
+  gl->m_proc.glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, hinted);
+  const GLenum error = glGetError();
+  if (error != GL_NO_ERROR) {
+    // Back to the image it had; the new one never showed.
+    gl->m_proc.glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, image);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    gl->m_proc.eglDestroyImageKHR(gl->m_eglDisplay, hinted);
+    return;
+  }
+  glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+  gl->m_proc.eglDestroyImageKHR(gl->m_eglDisplay, image);
+  image = hinted;
+  record.hint = wanted;
+  record.hinted = true;
+  g.stats.yuvRehinted++;
+  omarchyAmbientCountYUVHint(wanted);
+}
+
 // The background's current texture, if it is a YUV dmabuf Hyprland bound to
 // GL_TEXTURE_2D, moves to GL_TEXTURE_EXTERNAL_OES. Runs right after Hyprland
 // took a commit (the texture is the one of the buffer just committed, and
@@ -1271,6 +1395,8 @@ static void omarchyAmbientUnlockYUV(const PHLLS &layer) {
   if (!tex || !omarchyAmbientFormatYUV(tex->m_drmFormat))
     return;
   if (tex->m_type == Render::TEXTURE_EXTERNAL) {
+    if (g.yuvEpoch != 0)
+      omarchyAmbientRehintYUV(layer, surface, tex);
     if (omarchyAmbientYUVReattach(g.yuvReattach->value(), g.glNvidia))
       omarchyAmbientRefreshYUV(surface, tex);
     return;
@@ -1290,11 +1416,11 @@ static void omarchyAmbientUnlockYUV(const PHLLS &layer) {
 
   void *hinted = nullptr;
   const auto &buffer = surface->m_current.buffer;
-  const auto matrix = omarchyAmbientYUVMatrix(int(tex->m_size.x), int(tex->m_size.y));
+  const auto hint = omarchyAmbientYUVHintFor(int(tex->m_size.x), int(tex->m_size.y), omarchyAmbientYUVOverrideFor(layer));
   if (buffer && buffer->m_texture == tex) {
     const auto attrs = buffer->dmabuf();
     if (attrs.success && attrs.format == tex->m_drmFormat)
-      hinted = omarchyAmbientImportYUV(attrs, matrix);
+      hinted = omarchyAmbientImportYUV(attrs, hint);
   }
   GLuint id = hinted ? omarchyAmbientBindExternal(hinted) : 0;
   if (!id && hinted) {
@@ -1320,9 +1446,56 @@ static void omarchyAmbientUnlockYUV(const PHLLS &layer) {
   if (hinted) {
     gl->m_proc.eglDestroyImageKHR(gl->m_eglDisplay, image);
     image = hinted;
-    (matrix == eOmarchyAmbientYUVMatrix::BT709 ? g.stats.yuvBt709 : g.stats.yuvBt601)++;
+    omarchyAmbientCountYUVHint(hint);
   }
+  auto &record = omarchyAmbientYUVRecord(tex);
+  record.hint = hint;
+  record.hinted = hinted != nullptr;
+  record.epoch = g.yuvEpoch;
   g.stats.yuvRebound++;
+}
+
+// name=matrix/range, ... as hyprctl ambient yuv and caps print them.
+static std::string omarchyAmbientYUVOverridesText() {
+  std::string out;
+  for (const auto &[name, over] : g_pOmarchyAmbient->yuvOverrides)
+    out += std::format("{}{}={}/{}", out.empty() ? "" : ",", name, omarchyAmbientYUVMatrixName(over.matrix), omarchyAmbientYUVRangeName(over.range));
+  return out.empty() ? "none" : out;
+}
+
+// hyprctl ambient yuv [<OUTPUT> <matrix> [range]]: the matrix and range the
+// YUV frames of an output's background are read with, when the size's rule
+// is wrong for the stream (logic.hpp). Lasts until the plugin is unloaded.
+// It reaches the textures already showing at once: each is imported again on
+// its background's next commit, and the ones on screen right here.
+static IPC::Socket1::SResponse omarchyAmbientYUVCommand(const IPC::Socket1::SRequest &request) {
+  auto &g = *g_pOmarchyAmbient;
+  const auto command = omarchyAmbientParseYUV(request.command);
+  if (!command)
+    return {"usage: hyprctl ambient yuv [<OUTPUT|*> <bt601|bt709|bt2020|auto> [narrow|full|auto]]"};
+  if (command->list)
+    return {omarchyAmbientYUVOverridesText()};
+  if (command->output != "*" && std::ranges::none_of(State::monitorState()->monitors(), [&](const auto &m) { return m && m->m_name == command->output; }) &&
+      !command->over.empty())
+    return {std::format("ambient yuv: no such output: {}", command->output)};
+  const auto it = g.yuvOverrides.find(command->output);
+  const SOmarchyAmbientYUVOverride before = it == g.yuvOverrides.end() ? SOmarchyAmbientYUVOverride{} : it->second;
+  if (before == command->over)
+    return {"ok"};
+  if (command->over.empty())
+    g.yuvOverrides.erase(it);
+  else
+    g.yuvOverrides.insert_or_assign(std::string(command->output), command->over);
+  g.yuvEpoch++;
+  for (const auto &hook : g.layerHooks) {
+    const auto layer = hook.layer.lock();
+    if (!layer || !layer->mapped())
+      continue;
+    omarchyAmbientUnlockYUV(layer);
+    if (const auto monitor = layer->m_monitor.lock())
+      g_pHyprRenderer->damageMonitor(monitor);
+  }
+  return {"ok"};
 }
 
 // hyprctl ambient caps [-j]: what this build can do and what it did.
@@ -1340,6 +1513,10 @@ static IPC::Socket1::SResponse omarchyAmbientCapsCommand(const IPC::Socket1::SRe
   uint64_t revalidateMs = 0;
   for (const auto &[_, cache] : g.looks)
     revalidateMs = std::max<uint64_t>(revalidateMs, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(cache.revalidate).count()));
+  // And the longest wait between two walks while keys or buttons go down.
+  uint64_t inputWaitMs = 0;
+  for (const auto &[_, cache] : g.looks)
+    inputWaitMs = std::max<uint64_t>(inputWaitMs, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(cache.inputWait).count()));
   using Field = std::pair<std::string, std::variant<uint64_t, std::string>>;
   const std::vector<Field> fields = {
       {"nv12_ext", uint64_t(external)},
@@ -1351,6 +1528,10 @@ static IPC::Socket1::SResponse omarchyAmbientCapsCommand(const IPC::Socket1::SRe
       {"yuv_rebound", g.stats.yuvRebound},
       {"yuv_bt709", g.stats.yuvBt709},
       {"yuv_bt601", g.stats.yuvBt601},
+      {"yuv_bt2020", g.stats.yuvBt2020},
+      {"yuv_full_range", g.stats.yuvFullRange},
+      {"yuv_rehinted", g.stats.yuvRehinted},
+      {"yuv_overrides", omarchyAmbientYUVOverridesText()},
       {"yuv_failed", g.stats.yuvFailed},
       {"yuv_refreshed", g.stats.yuvRefreshed},
       {"yuv_reattach", uint64_t(omarchyAmbientYUVReattach(g.yuvReattach->value(), g.glNvidia))},
@@ -1361,6 +1542,9 @@ static IPC::Socket1::SResponse omarchyAmbientCapsCommand(const IPC::Socket1::SRe
       {"scene_rechecked", g.stats.sceneRechecked},
       {"scene_revalidated", g.stats.sceneRevalidated},
       {"scene_revalidate_ms", revalidateMs},
+      {"scene_input_events", g.stats.inputEvents},
+      {"scene_input_walks", g.stats.sceneInputWalks},
+      {"scene_input_wait_ms", inputWaitMs},
       {"clip_fast", g.stats.clipFast},
       {"clip_occluded", g.stats.clipOccluded},
       {"clip_rebuilt", g.stats.clipRebuilt},
@@ -1429,17 +1613,13 @@ static IPC::Socket1::SResponse omarchyAmbientKeywordCommand(const IPC::Socket1::
 }
 
 // How long a background waits between two blur recomputes; none for 0.
-// When the pointer is over a window, blur_fps_rest (default 3) further caps
+// At rest (the pointer over a window, or on another output: the scene is not
+// following it either way), blur_fps_rest (default 3) further caps
 // full-output blur recomputes to save GPU power while working in apps.
-static std::optional<OmarchyAmbientClock::duration> omarchyAmbientBlurInterval(bool cursorOverWindow = false) {
-  auto fps = g_pOmarchyAmbient->blurFps->value();
+static std::optional<OmarchyAmbientClock::duration> omarchyAmbientBlurInterval(bool rest = false) {
+  const auto fps = omarchyAmbientBlurFps(g_pOmarchyAmbient->blurFps->value(), g_pOmarchyAmbient->blurFpsRest->value(), rest);
   if (fps <= 0)
     return std::nullopt;
-  if (cursorOverWindow) {
-    const auto rest = g_pOmarchyAmbient->blurFpsRest->value();
-    if (rest > 0 && rest < fps)
-      fps = rest;
-  }
   return std::chrono::duration_cast<OmarchyAmbientClock::duration>(std::chrono::duration<double>(1.0 / double(fps)));
 }
 
@@ -1523,8 +1703,11 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
     return;
   // The size onCommit will give the layer; anything else is a resize.
   const auto &current = surface->m_current;
-  const Vector2D size = current.scale == 1 && monitor->m_scale != 1.F && current.viewport.hasDestination ? current.viewport.destination : current.size;
-  if (size != layer->m_geometry.size() || layer->m_geometry.w <= 0 || layer->m_geometry.h <= 0)
+  // A viewported buffer (fewer pixels than the output shows, scaled up) has
+  // its destination in both, so it is clipped like any other (logic.hpp).
+  const auto size = omarchyAmbientCommitSize({current.size.x, current.size.y}, current.scale, monitor->m_scale, current.viewport.hasDestination,
+                                             {current.viewport.destination.x, current.viewport.destination.y});
+  if (!omarchyAmbientCommitKeepsSize(size, {layer->m_geometry.w, layer->m_geometry.h}))
     return;
   const auto wlSurface = layer->wlSurface();
   if (!wlSurface || wlSurface->resource() != surface)
@@ -1537,7 +1720,7 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   // Two words for the blur throttle, so it takes no second look after
   // onCommit and copies no region of this one.
   g.commit.reachVersion = view.version;
-  g.commit.cursorOverWindow = view.cursorOverWindow;
+  g.commit.blurRest = omarchyAmbientBlurRest(view.cursorOverWindow, view.pointerOnOutput);
   g.commit.reachKnown = true;
   // An output that is off draws nothing; it gets Hyprland's damage as usual,
   // ready for when it comes back on.
@@ -1617,7 +1800,7 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
         const auto &fresh = omarchyAmbientLook(monitor, std::nullopt, true);
         g.stats.sceneRechecked++;
         g.commit.reachVersion = fresh.version;
-        g.commit.cursorOverWindow = fresh.cursorOverWindow;
+        g.commit.blurRest = omarchyAmbientBlurRest(fresh.cursorOverWindow, fresh.pointerOnOutput);
         g.commit.cut = omarchyAmbientClipFor(*lookCache, fresh, geometry, holding);
         kept = damage.copy().intersect(g.commit.cut->local);
       }
@@ -1650,9 +1833,9 @@ static void omarchyAmbientThrottleBlur(const PHLMONITOR &monitor, const PHLLS &l
   if (!commit.reachKnown) {
     view = &omarchyAmbientLook(monitor);
     commit.reachVersion = view->version;
-    commit.cursorOverWindow = view->cursorOverWindow;
+    commit.blurRest = omarchyAmbientBlurRest(view->cursorOverWindow, view->pointerOnOutput);
   }
-  const auto interval = omarchyAmbientBlurInterval(commit.cursorOverWindow);
+  const auto interval = omarchyAmbientBlurInterval(commit.blurRest);
   if (!interval)
     return;
   const auto now = OmarchyAmbientClock::now();
@@ -1760,8 +1943,9 @@ static void omarchyAmbientBlurTick(SP<CEventLoopTimer> self, void *) {
       continue;
     auto &blur = it->second;
     const auto lit = g.looks.find(monitor->m_name);
-    const bool overWin = lit != g.looks.end() && lit->second.valid && lit->second.view.cursorOverWindow;
-    const auto interval = omarchyAmbientBlurInterval(overWin);
+    const bool rest =
+        lit != g.looks.end() && lit->second.valid && omarchyAmbientBlurRest(lit->second.view.cursorOverWindow, lit->second.view.pointerOnOutput);
+    const auto interval = omarchyAmbientBlurInterval(rest);
     // Commits still coming will recompute it themselves once it is due; the
     // timer looks again just after that.
     if (interval && now - blur.lastCommit < OMARCHY_AMBIENT_BLUR_SETTLE) {
@@ -1839,7 +2023,7 @@ static void omarchyAmbientBlurCatchUp(const PHLMONITOR &monitor, const SOmarchyA
   if (!moved)
     return;
   const auto now = OmarchyAmbientClock::now();
-  const auto interval = omarchyAmbientBlurInterval(view.cursorOverWindow);
+  const auto interval = omarchyAmbientBlurInterval(omarchyAmbientBlurRest(view.cursorOverWindow, view.pointerOnOutput));
   if (unseen || !interval || now - blur.last >= *interval) {
     blur.stale.clear();
     blur.owed = false;
@@ -2130,6 +2314,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
       HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{.name = "ambient caps", .match = IPC::Socket1::COMMAND_MATCH_EXACT, .handler = omarchyAmbientCapsCommand});
   g.keywordCommand = HyprlandAPI::registerHyprCtlCommand(
       handle, IPC::Socket1::SCommand{.name = std::string(OMARCHY_AMBIENT_KEYWORD_PREFIX), .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = omarchyAmbientKeywordCommand});
+  // A prefix of its own as well: "ambient" and "ambient caps" match exactly.
+  g.yuvCommand = HyprlandAPI::registerHyprCtlCommand(
+      handle, IPC::Socket1::SCommand{.name = std::string(OMARCHY_AMBIENT_YUV_PREFIX), .match = IPC::Socket1::COMMAND_MATCH_PREFIX, .handler = omarchyAmbientYUVCommand});
 
   g.timer = makeShared<CEventLoopTimer>(std::nullopt, omarchyAmbientTick, nullptr);
   g.rectsTimer = makeShared<CEventLoopTimer>(std::nullopt, omarchyAmbientRectsTick, nullptr);
@@ -2151,8 +2338,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
       omarchyAmbientBlurCatchUp(monitor, *view);
   }));
   // A hardware cursor moves without drawing a frame. Only the pointer
-  // entering or leaving a window is looked into, and not again while a
-  // change waits out its debounce.
+  // entering or leaving a window or the output is looked into, and not again
+  // while a change waits out its debounce.
   g.listeners.push_back(events.input.mouse.move.listen([](Vector2D pointer, Event::SCallbackInfo &) {
     auto &g = *g_pOmarchyAmbient;
     if (g.rectsReported.empty())
@@ -2164,19 +2351,21 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
       if (const auto rep = g.reported.find(monitor->m_name);
           rep != g.reported.end() && (rep->second == eOmarchyAmbientState::OFF || rep->second == eOmarchyAmbientState::LOCKED))
         continue;
-      // Fast reject monitors the pointer is not on when it wasn't over a window there.
-      if (!it->second.cursorOverWindow && !monitor->logicalBox().containsPoint(pointer))
+      // Fast reject monitors the pointer is not on, when it was neither on
+      // them nor over a window there.
+      const SOmarchyAmbientPointerState sent{it->second.cursorOverWindow, it->second.pointerOnOutput};
+      const bool on = omarchyAmbientPointInBox(pointer.x, pointer.y, omarchyAmbientBoxOf(monitor->logicalBox()));
+      if (omarchyAmbientPointerSkip(sent, on))
         continue;
-      if (omarchyAmbientCursorOverWindow(monitor, pointer) != it->second.cursorOverWindow)
+      if (on != sent.pointerOnOutput || omarchyAmbientCursorOverWindow(monitor, pointer) != sent.cursorOverWindow)
         omarchyAmbientReport(monitor, pointer);
     }
   }));
   g.listeners.push_back(events.layer.opened.listen([](PHLLS layer) { omarchyAmbientLayerChanged(layer, true); }));
   g.listeners.push_back(events.layer.closed.listen([](PHLLS layer) { omarchyAmbientLayerChanged(layer, false); }));
   // The scene gate: everything after which a window, bar or workspace may sit
-  // elsewhere, show or hide, or hide the background differently. Input that
-  // runs a keybind or starts a drag counts too; a drag in flight and
-  // animations are caught by omarchyAmbientMoving on every look.
+  // elsewhere, show or hide, or hide the background differently. A drag in
+  // flight and animations are caught by omarchyAmbientMoving on every look.
   const auto dirty = [] { omarchyAmbientSceneDirty(); };
   auto &w = events.window;
   for (auto *signal : {&w.open, &w.openLate, &w.close, &w.fullscreen, &w.floating, &w.pin, &w.updateRules})
@@ -2202,8 +2391,23 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g.listeners.push_back(signal->listen([](PHLMONITOR monitor) { omarchyAmbientWatchMonitor(monitor); }));
   g.listeners.push_back(mon.layoutChanged.listen(dirty));
   g.listeners.push_back(events.config.props_refreshed.listen(dirty));
-  g.listeners.push_back(events.input.mouse.button.listen(dirty));
-  g.listeners.push_back(events.input.keyboard.key.listen(dirty));
+  // Keys and buttons announce nothing: they ask for a revalidation soon
+  // (logic.hpp), so typing walks no scene a key and resets no backoff.
+  const auto input = [](bool mayBind) {
+    auto &g = *g_pOmarchyAmbient;
+    g.inputAt = OmarchyAmbientClock::now();
+    g.stats.inputEvents++;
+    if (!mayBind)
+      return;
+    for (auto &[_, cache] : g.looks)
+      cache.inputWait = OMARCHY_AMBIENT_INPUT_WAIT_MIN;
+  };
+  g.listeners.push_back(events.input.mouse.button.listen([input](IPointer::SButtonEvent, Event::SCallbackInfo &) { input(false); }));
+  g.listeners.push_back(events.input.keyboard.key.listen([input](IKeyboard::SKeyEvent event, Event::SCallbackInfo &) {
+    if (event.state != WL_KEYBOARD_KEY_STATE_PRESSED)
+      return;
+    input(g_pInputManager && omarchyAmbientKeyMayBind(static_cast<uint32_t>(g_pInputManager->getModsFromAllKBs())));
+  }));
   g.listeners.push_back(events.gesture.swipe.begin.listen(dirty));
   g.listeners.push_back(events.gesture.swipe.end.listen(dirty));
   g.listeners.push_back(events.monitor.removed.listen([](PHLMONITOR monitor) {
@@ -2251,5 +2455,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::unregisterHyprCtlCommand(g.handle, g.capsCommand);
   if (g.keywordCommand)
     HyprlandAPI::unregisterHyprCtlCommand(g.handle, g.keywordCommand);
+  if (g.yuvCommand)
+    HyprlandAPI::unregisterHyprCtlCommand(g.handle, g.yuvCommand);
   g_pOmarchyAmbient.reset();
 }

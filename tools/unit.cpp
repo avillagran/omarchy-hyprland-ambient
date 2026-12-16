@@ -164,7 +164,9 @@ int main() {
                                        .keyChanged = false,
                                        .moving = false,
                                        .sinceWalk = 10ms,
-                                       .revalidate = 100ms};
+                                       .revalidate = 100ms,
+                                       .inputPending = false,
+                                       .inputWait = 100ms};
   check("a still desktop reuses the last walk", !omarchyAmbientMustWalk(still));
   auto in = still;
   in.generation = 8;
@@ -581,6 +583,235 @@ int main() {
     check("-1 is auto for yuv_reattach", omarchyAmbientParseKeywordInt("-1", -1, 1) == -1);
     check("true is 1, off is 0", omarchyAmbientParseKeywordInt("true", 0, 1) == 1 && omarchyAmbientParseKeywordInt("off", 0, 1) == 0);
     check("garbage is refused", !omarchyAmbientParseKeywordInt("5fps", 0, 240) && !omarchyAmbientParseKeywordInt("", 0, 240));
+  }
+
+  // ---- Tanda 14 ----
+  // The pointer on another output: the scene is at rest there.
+  {
+    const SOmarchyAmbientBox left{0, 0, 1920, 1080}, right{1920, 0, 2560, 1440};
+    check("a pointer inside the output's box is on it", omarchyAmbientPointInBox(100, 100, left) && omarchyAmbientPointInBox(0, 0, left));
+    check("the box ends before its far edges, where the next output starts",
+          !omarchyAmbientPointInBox(1920, 100, left) && omarchyAmbientPointInBox(1920, 100, right) && !omarchyAmbientPointInBox(100, 1080, left));
+    check("a pointer nowhere (no input manager) is on no output", !omarchyAmbientPointInBox(-1e9, -1e9, left) && !omarchyAmbientPointInBox(-1e9, -1e9, right));
+    check("the blur rests with the pointer over a window", omarchyAmbientBlurRest(true, true));
+    check("the blur rests with the pointer on another output", omarchyAmbientBlurRest(false, false));
+    check("the blur follows blur_fps with the pointer on the bare background", !omarchyAmbientBlurRest(false, true));
+    check("pointer on another output: blur_fps_rest 3 instead of blur_fps 15",
+          omarchyAmbientBlurFps(15, 3, omarchyAmbientBlurRest(false, false)) == 3 && omarchyAmbientBlurFps(15, 3, omarchyAmbientBlurRest(false, true)) == 15);
+    check("blur_fps_rest 0 follows blur_fps, and never raises it", omarchyAmbientBlurFps(15, 0, true) == 15 && omarchyAmbientBlurFps(15, 30, true) == 15);
+    check("blur_fps 0 is every frame, rest or not", omarchyAmbientBlurFps(0, 3, true) == 0 && omarchyAmbientBlurFps(-1, 3, false) == 0);
+
+    const SOmarchyAmbientPointerState bare{false, true}, overWindow{true, true}, away{false, false};
+    check("the pointer coming to the output wakes the scene at once", omarchyAmbientPointerWoke(away, bare));
+    check("so does the pointer leaving a window", omarchyAmbientPointerWoke(overWindow, bare));
+    check("the pointer leaving the output waits out the debounce", !omarchyAmbientPointerWoke(bare, away) && !(bare == away));
+    check("the pointer entering a window waits it out too", !omarchyAmbientPointerWoke(bare, overWindow));
+    check("coming from another output straight onto a window still reports the output", omarchyAmbientPointerWoke(away, overWindow));
+    check("nothing changed, nothing woke", !omarchyAmbientPointerWoke(bare, bare) && !omarchyAmbientPointerWoke(away, away));
+    check("a motion on another output is skipped for an output the pointer was not on", omarchyAmbientPointerSkip(away, false));
+    check("the motion that leaves the output is looked into", !omarchyAmbientPointerSkip(bare, false) && !omarchyAmbientPointerSkip(overWindow, false));
+    check("the motion that arrives is looked into", !omarchyAmbientPointerSkip(away, true));
+    check("a stale 'over a window' of an output the pointer left is cleared", !omarchyAmbientPointerSkip(SOmarchyAmbientPointerState{true, false}, false));
+  }
+
+  // hyprctl ambient yuv <OUTPUT> <matrix> [range].
+  {
+    check("EGL's values: REC2020 0x3281, full range 0x3282", OMARCHY_AMBIENT_EGL_ITU_REC2020 == 0x3281 && OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE == 0x3282);
+    check("BT.2020 is hinted EGL_ITU_REC2020_EXT, narrow range unless said",
+          omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix::BT2020) == SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC2020, OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE});
+    check("full range is hinted EGL_YUV_FULL_RANGE_EXT",
+          omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix::BT601, eOmarchyAmbientYUVRange::FULL) ==
+              SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC601, OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE});
+    check("no override: the height heuristic, narrow range",
+          omarchyAmbientYUVHintFor(1920, 1080) == omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix::BT709) &&
+              omarchyAmbientYUVHintFor(720, 576) == omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix::BT601) &&
+              omarchyAmbientYUVHintFor(720, 576, SOmarchyAmbientYUVOverride{}) == omarchyAmbientYUVHint(eOmarchyAmbientYUVMatrix::BT601));
+    const SOmarchyAmbientYUVOverride uhd{.matrix = eOmarchyAmbientYUVMatrix::BT2020, .range = std::nullopt};
+    const SOmarchyAmbientYUVOverride fullOnly{.matrix = std::nullopt, .range = eOmarchyAmbientYUVRange::FULL};
+    const SOmarchyAmbientYUVOverride sdFull{.matrix = eOmarchyAmbientYUVMatrix::BT601, .range = eOmarchyAmbientYUVRange::FULL};
+    check("a bt2020 override names BT.2020 at any size and keeps narrow range",
+          omarchyAmbientYUVHintFor(3840, 2160, uhd) == SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC2020, OMARCHY_AMBIENT_EGL_YUV_NARROW_RANGE} &&
+              omarchyAmbientYUVHintFor(640, 480, uhd).colorSpace == OMARCHY_AMBIENT_EGL_ITU_REC2020);
+    check("a range-only override keeps the size's matrix",
+          omarchyAmbientYUVHintFor(1920, 1080, fullOnly) == SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC709, OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE} &&
+              omarchyAmbientYUVHintFor(640, 480, fullOnly) == SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC601, OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE});
+    check("bt601 full on a 1080p stream overrides both halves",
+          omarchyAmbientYUVHintFor(1920, 1080, sdFull) == SOmarchyAmbientYUVHint{OMARCHY_AMBIENT_EGL_ITU_REC601, OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE});
+    check("a hint says which matrix it counts under",
+          omarchyAmbientYUVHintMatrix(omarchyAmbientYUVHintFor(1, 1, uhd)) == eOmarchyAmbientYUVMatrix::BT2020 &&
+              omarchyAmbientYUVHintMatrix(omarchyAmbientYUVHintFor(1920, 1080)) == eOmarchyAmbientYUVMatrix::BT709 &&
+              omarchyAmbientYUVHintMatrix(omarchyAmbientYUVHintFor(640, 480)) == eOmarchyAmbientYUVMatrix::BT601);
+    check("an empty override is empty, a half set one is not", SOmarchyAmbientYUVOverride{}.empty() && !uhd.empty() && !fullOnly.empty());
+
+    const SOmarchyAmbientDmabuf p010{.width = 3840,
+                                     .height = 2160,
+                                     .format = DRM_FORMAT_P010,
+                                     .planes = 2,
+                                     .fds = {9, 9, -1, -1},
+                                     .offsets = {0, 16588800, 0, 0},
+                                     .strides = {7680, 7680, 0, 0},
+                                     .modifier = DRM_FORMAT_MOD_INVALID};
+    OmarchyAmbientEGLAttribs byHint{}, byMatrix{};
+    const size_t n = omarchyAmbientYUVAttribs(p010, true, omarchyAmbientYUVHintFor(p010.width, p010.height, SOmarchyAmbientYUVOverride{eOmarchyAmbientYUVMatrix::BT2020, eOmarchyAmbientYUVRange::FULL}), byHint);
+    check("the import of an overridden P010 frame names REC2020 and full range",
+          n == 6 + 2 * 6 + 7 && byHint[n - 7] == OMARCHY_AMBIENT_EGL_YUV_COLOR_SPACE_HINT && byHint[n - 6] == OMARCHY_AMBIENT_EGL_ITU_REC2020 &&
+              byHint[n - 5] == OMARCHY_AMBIENT_EGL_SAMPLE_RANGE_HINT && byHint[n - 4] == OMARCHY_AMBIENT_EGL_YUV_FULL_RANGE && byHint[n - 1] == OMARCHY_AMBIENT_EGL_NONE);
+    const size_t m = omarchyAmbientYUVAttribs(p010, true, eOmarchyAmbientYUVMatrix::BT709, byMatrix);
+    OmarchyAmbientEGLAttribs byAuto{};
+    const size_t a = omarchyAmbientYUVAttribs(p010, true, omarchyAmbientYUVHintFor(p010.width, p010.height), byAuto);
+    check("with no override the import is the one the matrix alone gave", m == a && byMatrix == byAuto && byMatrix[m - 6] == OMARCHY_AMBIENT_EGL_ITU_REC709);
+
+    const auto list = omarchyAmbientParseYUV("ambient yuv");
+    check("ambient yuv alone lists", list && list->list);
+    const auto listPadded = omarchyAmbientParseYUV("ambient yuv  \n");
+    check("padding after it still lists", listPadded && listPadded->list);
+    const auto dp = omarchyAmbientParseYUV("ambient yuv DP-1 bt2020 full");
+    check("ambient yuv DP-1 bt2020 full parses",
+          dp && !dp->list && dp->output == "DP-1" && dp->over.matrix == eOmarchyAmbientYUVMatrix::BT2020 && dp->over.range == eOmarchyAmbientYUVRange::FULL);
+    const auto noRange = omarchyAmbientParseYUV("ambient yuv eDP-1 bt601");
+    check("the range may be left out: auto", noRange && noRange->output == "eDP-1" && noRange->over.matrix == eOmarchyAmbientYUVMatrix::BT601 && !noRange->over.range);
+    const auto rangeOnly = omarchyAmbientParseYUV("ambient yuv HDMI-A-1 auto narrow");
+    check("auto narrow sets the range only", rangeOnly && !rangeOnly->over.matrix && rangeOnly->over.range == eOmarchyAmbientYUVRange::NARROW);
+    const auto clear = omarchyAmbientParseYUV("ambient yuv DP-1 auto auto");
+    check("auto auto forgets the override", clear && !clear->list && clear->over.empty());
+    const auto clearShort = omarchyAmbientParseYUV("ambient yuv DP-1 auto");
+    check("and so does auto alone", clearShort && clearShort->over.empty());
+    const auto every = omarchyAmbientParseYUV("ambient yuv *   bt709\tfull \n");
+    check("* is every output, and padding is dropped",
+          every && every->output == "*" && every->over.matrix == eOmarchyAmbientYUVMatrix::BT709 && every->over.range == eOmarchyAmbientYUVRange::FULL);
+    check("an output without a matrix is refused", !omarchyAmbientParseYUV("ambient yuv DP-1"));
+    check("an unknown matrix is refused, not taken for auto", !omarchyAmbientParseYUV("ambient yuv DP-1 bt470") && !omarchyAmbientParseYUV("ambient yuv DP-1 BT709"));
+    check("an unknown range is refused", !omarchyAmbientParseYUV("ambient yuv DP-1 bt709 limited"));
+    check("a fourth word is refused", !omarchyAmbientParseYUV("ambient yuv DP-1 bt709 full now"));
+    check("ambient yuvx, ambient caps and ambient are not this command",
+          !omarchyAmbientParseYUV("ambient yuvx DP-1 bt709") && !omarchyAmbientParseYUV("ambient caps") && !omarchyAmbientParseYUV("ambient"));
+    check("overrides print as bt601/bt709/bt2020/auto and narrow/full/auto",
+          omarchyAmbientYUVMatrixName(eOmarchyAmbientYUVMatrix::BT601) == "bt601" && omarchyAmbientYUVMatrixName(eOmarchyAmbientYUVMatrix::BT709) == "bt709" &&
+              omarchyAmbientYUVMatrixName(eOmarchyAmbientYUVMatrix::BT2020) == "bt2020" && omarchyAmbientYUVMatrixName(std::nullopt) == "auto" &&
+              omarchyAmbientYUVRangeName(eOmarchyAmbientYUVRange::NARROW) == "narrow" && omarchyAmbientYUVRangeName(eOmarchyAmbientYUVRange::FULL) == "full" &&
+              omarchyAmbientYUVRangeName(std::nullopt) == "auto");
+  }
+
+  // Keys and buttons: a revalidation soon, never a walk at once.
+  {
+    SOmarchyAmbientGateInput typed = still;
+    typed.sinceWalk = 10ms;
+    typed.revalidate = 2000ms;
+    typed.inputPending = true;
+    typed.inputWait = 100ms;
+    check("a key 10 ms after a walk walks nothing", omarchyAmbientWalkReason(typed) == eOmarchyAmbientWalk::NONE);
+    typed.sinceWalk = 99ms;
+    check("nor 99 ms after it", omarchyAmbientWalkReason(typed) == eOmarchyAmbientWalk::NONE);
+    typed.sinceWalk = 100ms;
+    check("100 ms after the last walk it is a revalidation, not a change",
+          omarchyAmbientWalkReason(typed) == eOmarchyAmbientWalk::REVALIDATE && omarchyAmbientWalkForInput(typed));
+    check("that walk finding nothing leaves the catch-all's backoff alone", omarchyAmbientRevalidateNext(typed, false) == 2000ms);
+    check("and doubles the input wait", omarchyAmbientInputWaitNext(typed, false) == 200ms);
+    check("finding a change puts both back to 100 ms", omarchyAmbientRevalidateNext(typed, true) == 100ms && omarchyAmbientInputWaitNext(typed, true) == 100ms);
+    SOmarchyAmbientGateInput quiet = typed;
+    quiet.inputPending = false;
+    check("without input the same gate waits for the catch-all", omarchyAmbientWalkReason(quiet) == eOmarchyAmbientWalk::NONE && !omarchyAmbientWalkForInput(quiet));
+    quiet.sinceWalk = 2000ms;
+    check("whose walk is not counted as input's", omarchyAmbientWalkReason(quiet) == eOmarchyAmbientWalk::REVALIDATE && !omarchyAmbientWalkForInput(quiet));
+    check("and leaves the input wait as it was", omarchyAmbientInputWaitNext(quiet, false) == 100ms);
+    SOmarchyAmbientGateInput late = typed;
+    late.sinceWalk = 2500ms;
+    check("input after the catch-all was due anyway is the catch-all's walk", omarchyAmbientWalkReason(late) == eOmarchyAmbientWalk::REVALIDATE && !omarchyAmbientWalkForInput(late));
+    SOmarchyAmbientGateInput shortCatch = typed;
+    shortCatch.revalidate = 100ms;
+    shortCatch.inputWait = 1000ms;
+    shortCatch.sinceWalk = 100ms;
+    check("input never delays the catch-all", omarchyAmbientWalkReason(shortCatch) == eOmarchyAmbientWalk::REVALIDATE);
+    SOmarchyAmbientGateInput announced = typed;
+    announced.generation++;
+    announced.sinceWalk = 1ms;
+    check("an announced change still walks at once, input pending or not", omarchyAmbientWalkReason(announced) == eOmarchyAmbientWalk::CHANGE);
+    check("and puts the input wait back to 100 ms", omarchyAmbientInputWaitNext(announced, false) == 100ms);
+    SOmarchyAmbientGateInput forced = typed;
+    forced.force = true;
+    forced.sinceWalk = 5ms;
+    forced.inputWait = 400ms;
+    check("a forced walk before the wait was over proves nothing: the wait stays", omarchyAmbientInputWaitNext(forced, false) == 400ms);
+
+    check("the input wait is clamped to 100 ms .. 1 s",
+          omarchyAmbientInputWaitClamp(0ms) == 100ms && omarchyAmbientInputWaitClamp(5000ms) == 1000ms && omarchyAmbientInputWaitClamp(400ms) == 400ms);
+    check("two seconds without input put it back to 100 ms", omarchyAmbientInputWait(1000ms, false, 2000ms) == 100ms);
+    check("not sooner, and not while input is pending", omarchyAmbientInputWait(1000ms, false, 1999ms) == 1000ms && omarchyAmbientInputWait(800ms, true, 5000ms) == 800ms);
+    check("a plain key or Shift is typing", !omarchyAmbientKeyMayBind(0) && !omarchyAmbientKeyMayBind(1) && !omarchyAmbientKeyMayBind(2));
+    check("Ctrl, Alt or Super held may be a bind",
+          omarchyAmbientKeyMayBind(OMARCHY_AMBIENT_MOD_CTRL) && omarchyAmbientKeyMayBind(OMARCHY_AMBIENT_MOD_ALT) && omarchyAmbientKeyMayBind(OMARCHY_AMBIENT_MOD_SUPER | 1));
+
+    // Typing ten keys a second for a minute at 60 looks a second, as the
+    // plugin's look runs it: the walks, and what the catch-all backed off to.
+    const auto simulate = [&](bool typing, bool bumpsGeneration, int *inputWalks, OmarchyAmbientClock::duration *revalidate) {
+      SOmarchyAmbientGateInput gate = still;
+      auto walkedAt = OmarchyAmbientClock::time_point{} + 1h;
+      OmarchyAmbientClock::time_point inputAt{};
+      auto wait = OMARCHY_AMBIENT_REVALIDATE_MIN, inputWait = OMARCHY_AMBIENT_INPUT_WAIT_MIN;
+      int walks = 0;
+      *inputWalks = 0;
+      for (int look = 1; look <= 60 * 60; look++) {
+        const auto now = OmarchyAmbientClock::time_point{} + 1h + look * 16667us;
+        if (typing && look % 6 == 0) {
+          if (bumpsGeneration)
+            gate.generation++; // what the listeners did before
+          else
+            inputAt = now;
+        }
+        gate.sinceWalk = now - walkedAt;
+        gate.revalidate = wait;
+        gate.inputPending = walkedAt < inputAt;
+        gate.inputWait = inputWait = omarchyAmbientInputWait(inputWait, gate.inputPending, now - inputAt);
+        if (!omarchyAmbientMustWalk(gate))
+          continue;
+        walks++;
+        *inputWalks += omarchyAmbientWalkForInput(gate);
+        wait = omarchyAmbientRevalidateNext(gate, false);
+        inputWait = omarchyAmbientInputWaitNext(gate, false);
+        gate.walkedGeneration = gate.generation;
+        walkedAt = now;
+      }
+      *revalidate = wait;
+      return walks;
+    };
+    int inputWalks = 0, unused = 0;
+    OmarchyAmbientClock::duration backoff{}, backoffBefore{}, backoffIdle{};
+    const int walksBefore = simulate(true, true, &unused, &backoffBefore);
+    const int walksNow = simulate(true, false, &inputWalks, &backoff);
+    const int walksIdle = simulate(false, false, &unused, &backoffIdle);
+    std::printf("     a minute of typing: %d walks before, %d now (%d asked by input); idle %d\n", walksBefore, walksNow, inputWalks, walksIdle);
+    check("typing for a minute used to walk the scene once a key (600 walks)", walksBefore == 600 && backoffBefore == 100ms);
+    check("now it walks about once a second (under 75 walks)", walksNow < 75 && walksNow >= 55 && inputWalks >= 50);
+    // Input walks a second apart let it double up to 1.6 s and no further.
+    check("and the catch-all's backoff is no longer put back to 100 ms by each key", backoff == 1600ms);
+    check("a still desktop walks as before (about 34 in a minute)", walksIdle >= 30 && walksIdle <= 36 && backoffIdle == 2000ms);
+  }
+
+  // Viewported buffers and clip_damage: the size a commit leaves the layer.
+  {
+    const SOmarchyAmbientSize logical{1440, 900};
+    // Ambient's SVG renderer on a 2880x1800 panel at scale 2: a 2429x1518
+    // buffer under the 1440p pixel budget, buffer scale 1, viewport 1440x900.
+    const auto svgSurface = omarchyAmbientSurfaceSize({2429, 1518}, 1, true, logical);
+    check("a viewported buffer's surface has its destination's size", svgSurface == logical);
+    check("and the commit leaves the layer its size: clipped like any other",
+          omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(svgSurface, 1, 2.0, true, logical), logical));
+    check("the same on an output at scale 1 (a 5K panel drawn at 1440p)",
+          omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(omarchyAmbientSurfaceSize({2560, 1440}, 1, true, {5120, 2880}), 1, 1.0, true, {5120, 2880}), {5120, 2880}));
+    check("and on a fractional one (1.25: 2880x1800 shows 2304x1440)",
+          omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(omarchyAmbientSurfaceSize({2429, 1518}, 1, true, {2304, 1440}), 1, 1.25, true, {2304, 1440}), {2304, 1440}));
+    // The pixel budget changing (battery, the governor's slow class) changes
+    // the buffer, never the destination.
+    check("a smaller buffer under the same destination is no resize",
+          omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(omarchyAmbientSurfaceSize({1822, 1139}, 1, true, logical), 1, 2.0, true, logical), logical));
+    const auto intSurface = omarchyAmbientSurfaceSize({2880, 1800}, 2, false, {});
+    check("the old integer-scale buffer still gives the logical size", intSurface == logical && omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(intSurface, 2, 2.0, false, {}), logical));
+    const auto video = omarchyAmbientSurfaceSize({1920, 1080}, 1, true, {2560, 1440});
+    check("a 1080p video scaled to a 1440p output is clipped too", omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize(video, 1, 1.0, true, {2560, 1440}), {2560, 1440}));
+    check("a source rectangle without a destination gives its own size", omarchyAmbientSurfaceSize({1920, 1080}, 1, false, {}, true, {1280, 720}) == SOmarchyAmbientSize{1280, 720});
+    check("a commit of another size is a resize, left to Hyprland",
+          !omarchyAmbientCommitKeepsSize(omarchyAmbientCommitSize({1280, 800}, 1, 2.0, true, {1280, 800}), logical));
+    check("a layer with no size yet is never clipped", !omarchyAmbientCommitKeepsSize({0, 0}, {0, 0}) && !omarchyAmbientCommitKeepsSize(logical, {1440, 0}));
   }
 
   if (failures)
