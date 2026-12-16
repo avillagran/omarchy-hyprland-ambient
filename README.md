@@ -66,7 +66,17 @@ The plugin counts these as covering the background:
 - windows on a workspace that is showing, at the place they are headed to rather than where an animation has them, plus their border;
 - layers above the windows (bars, panels, notifications), unless one spans the whole output. A layer that big is a launcher or a picker that dims what is under it rather than hiding it.
 
-An Ambient background is a layer surface on the background or bottom layer whose namespace starts with `omarchy-ambient-`. Ambient's screensavers and the selector's previews sit higher, so the plugin does not watch them.
+The plugin takes a layer surface for an Ambient background when it sits on the background or bottom layer and carries one of these namespaces:
+
+| Namespace | Whose |
+|---|---|
+| `omarchy-ambient-<source>` | An Ambient scene, named after its source (`omarchy-ambient-video`, `omarchy-ambient-svg`, ...) |
+| `omarchy-ambient` | An Ambient scene started without a source name |
+| `owe-background` | The video background of [OWE](https://github.com/omacom/owe) (`owe-render`), which maps on the background layer |
+
+Both conditions must hold. The same names on the top or overlay layer are Ambient's screensavers and previews, and the plugin neither watches them nor touches their commits. The selector's previews (`omarchy-ambient-selector*`) are not backgrounds on any layer.
+
+Because OWE's background is on the list, loading the plugin gives `owe-render` the same treatment as an Ambient scene: `ambient: true` and the events for its output, and the clipped damage and throttled blur described below.
 
 ## Less work for Hyprland
 
@@ -75,7 +85,7 @@ When a bottom-layer surface commits a frame, Hyprland's `CLayerSurface::onCommit
 - it damages the surface's whole box, which on a background is the whole output;
 - it marks the output's precomputed blur stale. With a translucent tiled window on the output, Hyprland then redraws the whole output and runs the blur passes over all of it on the next frame.
 
-A 120 Hz scene therefore redraws and blurs the whole output 120 times a second. For Ambient's own backgrounds the plugin changes that:
+A 120 Hz scene therefore redraws and blurs the whole output 120 times a second. For the backgrounds it recognizes (see the namespaces above) the plugin changes that:
 
 - `clip_damage` limits the damage of each frame to `opaque_visible_rects`, intersected with the damage the scene itself declared. The skipped areas are under opaque windows, and Hyprland still redraws them from the latest frame as soon as anything uncovers them.
 - `blur_fps` lets a frame mark the blur stale at most that many times a second. If the scene pauses on a frame the blur has not seen yet, the plugin catches the blur up with one more redraw. When something else marked the blur stale already, the plugin leaves it marked.
@@ -148,15 +158,17 @@ tools/verify
 
 This builds the plugin in a podman image that has Hyprland, labwc, foot and weston, then checks it in a Hyprland nested in a headless labwc inside the container. Nothing reaches your session or your screen. On an NVIDIA machine, the image also needs the `nvidia-utils` that matches the host's driver.
 
-The checks run 86 cases:
+The checks run 177 cases:
 
 - loading, plus unloading and loading again three times;
 - tiled, floating and fullscreen windows, and workspace switches;
 - `min_visible`;
 - full-output layers;
+- every recognized namespace (`owe-background`, `omarchy-ambient-video`, the bare `omarchy-ambient`) on the background and the bottom layer, and the same names on the top and overlay layers, which must stay unwatched;
 - the JSON rectangles, `cursor_over_window` and `ambient_rects` events;
 - an output turning off, and a real session lock, each reported with no other state on the way;
 - `clip_damage` and `blur_fps` on an EGL background (`weston-simple-egl` through Ambient's layer shim), counted through `debug:log_damage`. These include the spatial blur test: no blur redraw for a change far from the blurred window or hidden under opaque windows, a redraw when the blurred window grows over a part that changed unseen, and normal redraws once the background under it changes;
+- the same `clip_damage`, `blur_fps`, `blur_fps_rest` and spatial blur checks for `owe-background` on the background layer and `omarchy-ambient-video` on both layers, and whole-surface damage left alone for those names on the top and overlay layers;
 - Ambient's own supervisor loading the plugin and stopping a background under a tiled window.
 
 Without `weston-simple-egl` in the image, the EGL cases are skipped and the script says so.

@@ -149,6 +149,27 @@ wait_windows() {
   for i in $(seq 50); do [[ $(windows) == "$1" ]] && return 0; sleep .1; done
   return 1
 }
+# The layer the namespace $1 is on: 0 background, 1 bottom, 2 top, 3 overlay.
+layer_level() {
+  hyprctl layers -j | jq -r --arg n "$1" '.[].levels | to_entries[] | select(any(.value[]; .namespace == $n)) | .key'
+}
+# The namespace $1 is on layer $2, and its output has an Ambient background
+# or has none ($3: true or false).
+layer_is() {
+  local level
+  level=$(layer_level "$1")
+  [[ $level == "$2" ]] && json_is ".ambient == $3" && return 0
+  echo "     $1 on layer ${level:-none}: $(hyprctl ambient -j)"
+  return 1
+}
+# More ambient_rects events than $1 came, and the output's JSON satisfies $2.
+rects_and_json() { rects_after "$1" && json_is "$2"; }
+# Waits up to two seconds for more state events than $1, the last of them $2.
+event_after() {
+  local i
+  for i in $(seq 20); do (($(events_count) > $1)) && break; sleep .1; done
+  (($(events_count) > $1)) && event_is "$2"
+}
 
 echo "Hyprland $(hyprctl version -j | jq -r .version), output $monitor"
 
@@ -175,6 +196,19 @@ start_layer 5 omarchy-ambient-test overlay
 sleep .3
 check "a screensaver layer sends no event" [ "$(events_count)" = 0 ]
 stop_layer 5
+
+# A background's name makes no background above the windows: neither OWE's
+# nor Ambient's is watched on the top or the overlay layer, and a selector
+# preview is watched on none.
+for spec in "owe-background overlay 3" "owe-background top 2" "omarchy-ambient-video overlay 3" "omarchy-ambient-video top 2" \
+  "omarchy-ambient top 2" "omarchy-ambient-selector-web bottom 1"; do
+  read -r name layer level <<<"$spec"
+  start_layer 5 "$name" "$layer"
+  sleep .3
+  check "$name on the $layer layer is no background" layer_is "$name" "$level" false
+  check "and sends no event" [ "$(events_count)" = 0 ]
+  stop_layer 5
+done
 
 # An Ambient background: the bottom layer, named after its source.
 check "the background maps on the bottom layer" start_layer 6 omarchy-ambient-test bottom
@@ -289,6 +323,32 @@ sleep .5
 check "and no events follow" [ "$(events_count)" = "$before" ]
 dispatch 'hl.dsp.window.close({ window = "class:late" })'
 wait_windows 0
+
+# Every background the plugin knows by name, on both layers under the
+# windows: OWE's (owe-render maps owe-background on the background layer),
+# Ambient's by source, and the bare name of a scene started without one.
+for spec in "owe-background background 0" "owe-background bottom 1" "omarchy-ambient-video background 0" \
+  "omarchy-ambient-video bottom 1" "omarchy-ambient bottom 1"; do
+  read -r name layer level <<<"$spec"
+  what="$name on the $layer layer"
+  before=$(events_count)
+  rects=$(rects_count)
+  start_layer 6 "$name" "$layer"
+  check "$what is a background" layer_is "$name" "$level" true
+  check "$what: its output announces itself visible" event_after "$before" visible
+  check "$what: with its rectangles, all of the output" rects_and_json "$rects" '.opaque_visible_rects == [[0, 0, 1280, 720]]'
+  foot --app-id=tile -e sleep 600 >/dev/null 2>&1 &
+  pids+=($!)
+  wait_windows 1
+  check "$what: a tiled window covers it" event_is covered
+  check "$what: and hides all but its edges" \
+    awk -v o="$(area opaque_visible_rects)" -v v="$(area visible_rects)" 'BEGIN { exit !(o > v && o < 921600 / 4) }'
+  dispatch 'hl.dsp.window.close({ window = "class:tile" })'
+  wait_windows 0
+  event_is visible >/dev/null
+  stop_layer 6
+  check "$what: its ending leaves nothing to watch" json_is '.ambient == false'
+done
 
 # An EGL background, the way Ambient's scenes draw: dmabuf buffers, a commit
 # every frame. With debug:log_damage Hyprland logs each damage it adds.
@@ -549,9 +609,108 @@ if command -v weston-simple-egl >/dev/null; then
   wait_windows 0
   eval_lua 'hl.config({ plugin = { ambient = { blur_fps = 30 } } })'
   check "Hyprland survives the blur throttle" kill -0 "$hyprland"
-  eval_lua 'hl.config({ debug = { log_damage = false } })'
   kill "$background"
+  for _ in $(seq 50); do hyprctl layers -j | grep -q '"omarchy-ambient-egl"' || break; sleep .1; done
   sleep .3
+
+  # The same work is saved for every background the plugin knows by name, on
+  # either layer under the windows, committing the way OWE's renderer and
+  # Ambient's scenes do: start_scene <namespace> <layer>
+  start_scene() {
+    OMARCHY_AMBIENT_NAMESPACE=$1 OMARCHY_AMBIENT_LAYER=$2 LD_PRELOAD=$scratch/build/omarchy-ambient-layer.so \
+      weston-simple-egl >"$scratch/egl.log" 2>&1 &
+    scene=$!
+    pids+=($scene)
+    for _ in $(seq 50); do hyprctl layers -j | grep -q "\"$1\"" && break; sleep .1; done
+    sleep 1
+  }
+  stop_scene() {
+    kill "$scene"
+    for _ in $(seq 50); do hyprctl layers -j | grep -q "\"$1\"" || break; sleep .1; done
+    sleep .3
+  }
+  ambient_set() { eval_lua "hl.config({ plugin = { ambient = { $1 } } })"; sleep .5; }
+  for spec in "owe-background background 0" "omarchy-ambient-video background 0" "omarchy-ambient-video bottom 1"; do
+    read -r name layer level <<<"$spec"
+    what="$name on the $layer layer"
+    ambient_set 'clip_damage = true, blur_fps = 0, blur_fps_rest = 0'
+    start_scene "$name" "$layer"
+    check "$what is an EGL background" layer_is "$name" "$level" true
+    n=$(damage_since "$own")
+    check "$what commits every frame ($n a second)" [ "$n" -gt 20 ] || sed "s/^/     /" "$scratch/egl.log"
+    n=$(damage_since "$whole")
+    check "$what: its commits skip Hyprland's whole-surface damage ($n)" [ "$n" = 0 ]
+    ambient_set 'clip_damage = false'
+    n=$(damage_since "$whole")
+    check "$what: clip_damage = false gives it back ($n)" [ "$n" -gt 20 ]
+    ambient_set 'clip_damage = true'
+    # Under a floating opaque window, only the strip it leaves is damaged.
+    foot --app-id=over -e sleep 600 >/dev/null 2>&1 &
+    pids+=($!)
+    wait_windows 1
+    dispatch 'hl.dsp.window.float({ action = "toggle", window = "class:over" })'
+    dispatch 'hl.dsp.window.resize({ window = "class:over", x = 1000, y = 920 })'
+    dispatch 'hl.dsp.window.move({ window = "class:over", x = -100, y = -100 })'
+    sleep .5
+    check "$what: a window hides all but a strip on the right" \
+      json_is '.opaque_visible_rects | length == 1 and .[0][0] > 640 and .[0][1] == 0 and .[0][3] == 720'
+    read -r strip < <(hyprctl ambient -j | jq -r --arg m "$monitor" '.[] | select(.name == $m) | .opaque_visible_rects[0][0]')
+    read -r left right < <(surface_sides)
+    check "$what: its commits damage only the strip ($right a second, $left elsewhere)" [ "$left" = 0 -a "$right" -gt 20 ]
+    dispatch 'hl.dsp.window.close({ window = "class:over" })'
+    wait_windows 0
+    # The blur behind a translucent tiled window, with the pointer over it.
+    weston-simple-egl >/dev/null 2>&1 &
+    glass=$!
+    pids+=($glass)
+    wait_windows 1
+    dispatch 'hl.dsp.cursor.move({ x = 640, y = 360 })'
+    sleep .5
+    n=$(damage_since 'Damage: Monitor')
+    check "$what: blur_fps = 0 redraws the output on every commit ($n a second)" [ "$n" -gt 15 ]
+    ambient_set 'blur_fps = 2'
+    n=$(damage_since 'Damage: Monitor')
+    check "$what: blur_fps = 2, about twice a second ($n)" [ "$n" -ge 1 -a "$n" -le 5 ]
+    ambient_set 'blur_fps = 60, blur_fps_rest = 2'
+    n=$(damage_since 'Damage: Monitor')
+    check "$what: blur_fps_rest = 2 caps it under the pointer ($n)" [ "$n" -ge 1 -a "$n" -le 5 ]
+    # The spatial test: a small xray window at the left edge, 107 pixels from
+    # what the scene changes. Out of the blur's reach with one pass, within it
+    # with three.
+    ambient_set 'blur_fps = 60, blur_fps_rest = 0'
+    blur 'size = 8, passes = 1, xray = true'
+    dispatch "hl.dsp.window.float({ action = \"toggle\", window = \"pid:$glass\" })"
+    dispatch "hl.dsp.window.resize({ window = \"pid:$glass\", x = 200, y = 300 })"
+    dispatch "hl.dsp.window.move({ window = \"pid:$glass\", x = 10, y = 210 })"
+    sleep .5
+    n=$(damage_since 'Damage: Monitor')
+    check "$what: a change out of the blur's reach redraws nothing ($n)" [ "$n" = 0 ]
+    blur 'passes = 3'
+    n=$(damage_since 'Damage: Monitor')
+    check "$what: one within its reach does ($n a second)" [ "$n" -ge 10 ]
+    blur 'passes = 1, xray = false'
+    kill "$glass"
+    wait_windows 0
+    stop_scene "$name"
+    check "$what: its ending leaves nothing to watch" json_is '.ambient == false'
+  done
+
+  # Above the windows the same names get none of it: Hyprland handles their
+  # commits alone, whole-surface damage included.
+  for spec in "owe-background overlay 3" "owe-background top 2" "omarchy-ambient-video overlay 3" "omarchy-ambient-video top 2"; do
+    read -r name layer level <<<"$spec"
+    what="$name on the $layer layer"
+    before=$(events_count)
+    start_scene "$name" "$layer"
+    check "$what is no EGL background" layer_is "$name" "$level" false
+    n=$(damage_since "$whole")
+    check "$what: its commits keep Hyprland's whole-surface damage ($n a second)" [ "$n" -gt 20 ]
+    check "$what: and send no event" [ "$(events_count)" = "$before" ]
+    stop_scene "$name"
+  done
+  ambient_set 'blur_fps = 30'
+  check "Hyprland survives backgrounds by every name and layer" kill -0 "$hyprland"
+  eval_lua 'hl.config({ debug = { log_damage = false } })'
 else
   echo "skip the EGL background: no weston-simple-egl in the image"
 fi

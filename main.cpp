@@ -28,7 +28,9 @@
 // Every commit of a bottom-layer surface makes Hyprland damage the whole
 // surface and recompute the blur behind translucent windows, so a 120 Hz
 // scene redraws the whole output and blurs it 120 times a second. For
-// Ambient's own backgrounds the plugin brackets that commit: the damage is
+// the backgrounds it knows by name (Ambient's omarchy-ambient and
+// omarchy-ambient-<source>, and OWE's owe-background, on the background or
+// bottom layer only) the plugin brackets that commit: the damage is
 // clipped to what no opaque window hides (clip_damage) and the blur is
 // recomputed at most blur_fps times a second, and only when what the frame
 // changed lands where a surface reads the precomputed blur. Hyprland's commit
@@ -79,6 +81,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -228,12 +231,26 @@ static constexpr uint32_t OMARCHY_AMBIENT_LAYER_TOP = 2;
 // or a tilt show what is under them.
 static constexpr double OMARCHY_AMBIENT_OCCLUDER_INSET = 12;
 
-// Ambient names its surfaces omarchy-ambient-<source> and puts backgrounds on
-// the bottom layer; its screensavers and the selector's previews sit above.
-static bool omarchyAmbientNamespace(const std::string &name) {
-  return name.starts_with("omarchy-ambient-") && !name.starts_with("omarchy-ambient-selector");
+// OWE's renderer (owe-render) names its video background, and nothing else.
+static constexpr std::string_view OMARCHY_AMBIENT_OWE_NAMESPACE = "owe-background";
+
+// Any surface of Ambient's, on whatever layer: omarchy-ambient-<source>, or
+// the bare omarchy-ambient of a scene started without a source name.
+static bool omarchyAmbientOwn(const std::string &name) {
+  return name == "omarchy-ambient" || name.starts_with("omarchy-ambient-");
 }
 
+// The names a background goes by: Ambient's own, the selector's previews
+// aside, and OWE's. The name alone makes no background; the layer does, since
+// Ambient's screensavers and previews carry the same names above the windows.
+static bool omarchyAmbientNamespace(const std::string &name) {
+  if (name == OMARCHY_AMBIENT_OWE_NAMESPACE)
+    return true;
+  return omarchyAmbientOwn(name) && !name.starts_with("omarchy-ambient-selector");
+}
+
+// A background sits under the windows, on the background layer (OWE) or the
+// bottom one (Ambient); the top and overlay layers never count.
 static bool omarchyAmbientBackground(const PHLLS &layer) {
   return layer && layer->mapped() && layer->m_layer <= OMARCHY_AMBIENT_LAYER_BOTTOM && omarchyAmbientNamespace(layer->m_namespace);
 }
@@ -524,7 +541,9 @@ static const SOmarchyAmbientView &omarchyAmbientLook(const PHLMONITOR &monitor, 
   for (uint32_t level = 0; level < monitor->m_layerSurfaceLayers.size(); level++) {
     for (const auto &ref : monitor->m_layerSurfaceLayers[level]) {
       const auto layer = ref.lock();
-      if (!layer || !layer->mapped() || !layer->alphaNonZero() || layer->m_namespace.starts_with("omarchy-ambient"))
+      // Ambient's surfaces on any layer, and a background by any of its names
+      // (OWE's too), hide or blur nothing of the background.
+      if (!layer || !layer->mapped() || !layer->alphaNonZero() || omarchyAmbientOwn(layer->m_namespace) || omarchyAmbientBackground(layer))
         continue;
       const auto box = layer->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
       if (box.w <= 0 || box.h <= 0 || !box.overlaps(scene.output))
@@ -1120,7 +1139,7 @@ static void omarchyAmbientRectsTick(SP<CEventLoopTimer> self, void *) {
 }
 
 static void omarchyAmbientLayerChanged(const PHLLS &layer, bool opened) {
-  if (!layer || !layer->m_namespace.starts_with("omarchy-ambient-"))
+  if (!layer || !(omarchyAmbientOwn(layer->m_namespace) || omarchyAmbientNamespace(layer->m_namespace)))
     return;
   if (opened)
     omarchyAmbientHookLayer(layer);
