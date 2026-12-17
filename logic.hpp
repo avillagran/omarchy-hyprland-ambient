@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <charconv>
@@ -912,4 +913,37 @@ constexpr eOmarchyAmbientCMStep omarchyAmbientCMStepFor(const SOmarchyAmbientCMF
   if (f.hidden && !f.force)
     return eOmarchyAmbientCMStep::SKIP;
   return eOmarchyAmbientCMStep::BLIT;
+}
+
+// Maps one buffer-space damage rectangle (after buffer transform) through an
+// optional wp_viewport source crop into surface-local logical coordinates.
+// Hyprland 0.57 CWLSurface::computeDamage intersects with viewport.source
+// without subtracting viewport.source.pos(), dropping a left strip (src.x > 0,
+// e.g. 16:9 video cover-cropped onto a 16:10 display) or top strip (src.y > 0).
+inline std::optional<SOmarchyAmbientBox> omarchyAmbientMapBufferDamageRect(const SOmarchyAmbientBox &rect, const SOmarchyAmbientSize &bufSize,
+                                                                           int bufferScale, bool hasSource,
+                                                                           const SOmarchyAmbientBox &viewportSource,
+                                                                           const SOmarchyAmbientSize &surfSize) {
+  if (rect.w <= 0 || rect.h <= 0 || bufSize.w <= 0 || bufSize.h <= 0 || surfSize.w <= 0 || surfSize.h <= 0)
+    return std::nullopt;
+  const double scale = bufferScale > 0 ? double(bufferScale) : 1.0;
+  const double sx = hasSource ? viewportSource.x * scale : 0.0;
+  const double sy = hasSource ? viewportSource.y * scale : 0.0;
+  const double sw = hasSource ? viewportSource.w * scale : bufSize.w;
+  const double sh = hasSource ? viewportSource.h * scale : bufSize.h;
+  if (sw <= 0 || sh <= 0)
+    return std::nullopt;
+  const double ix1 = std::max(rect.x, sx);
+  const double iy1 = std::max(rect.y, sy);
+  const double ix2 = std::min(rect.x + rect.w, sx + sw);
+  const double iy2 = std::min(rect.y + rect.h, sy + sh);
+  if (ix2 <= ix1 || iy2 <= iy1)
+    return std::nullopt;
+  const double lx1 = std::clamp(std::floor((ix1 - sx) * surfSize.w / sw), 0.0, surfSize.w);
+  const double ly1 = std::clamp(std::floor((iy1 - sy) * surfSize.h / sh), 0.0, surfSize.h);
+  const double lx2 = std::clamp(std::ceil((ix2 - sx) * surfSize.w / sw), 0.0, surfSize.w);
+  const double ly2 = std::clamp(std::ceil((iy2 - sy) * surfSize.h / sh), 0.0, surfSize.h);
+  if (lx2 <= lx1 || ly2 <= ly1)
+    return std::nullopt;
+  return SOmarchyAmbientBox{lx1, ly1, lx2 - lx1, ly2 - ly1};
 }

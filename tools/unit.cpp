@@ -903,6 +903,43 @@ int main() {
     check("hidden on SDR still releases (no copy owed)", omarchyAmbientCMStepFor(f) == S::RELEASE);
   }
 
+  // Buffer-damage mapping through wp_viewport.source (workaround for Hyprland
+  // 0.57 CWLSurface::computeDamage forgetting -viewport.source.pos()).
+  {
+    const SOmarchyAmbientSize buf{1280, 720};
+    const SOmarchyAmbientSize surf{1975, 1277};
+    const SOmarchyAmbientBox crop16x10{83.23, 0.0, 1113.54, 720.0};
+
+    // Full buffer damage on 16:9 cover-cropped onto 16:10 must cover x=0..1975
+    // (not leave x=0..147 or 0..294 undamaged).
+    const auto full = omarchyAmbientMapBufferDamageRect({0, 0, 1280, 720}, buf, 1, true, crop16x10, surf);
+    check("16:9 on 16:10 full damage starts at x=0", full && full->x == 0 && full->y == 0);
+    check("16:9 on 16:10 full damage covers full surface", full && full->w == 1975 && full->h == 1277);
+
+    // Partial left-edge damage inside crop starts at x=0.
+    const auto left = omarchyAmbientMapBufferDamageRect({83, 0, 170, 720}, buf, 1, true, crop16x10, surf);
+    check("16:9 on 16:10 left-edge partial damage starts at x=0", left && left->x == 0 && left->y == 0);
+    check("16:9 on 16:10 left-edge partial damage reaches ~302", left && left->w >= 300 && left->w <= 303 && left->h == 1277);
+
+    // Damage purely in the cropped-out left pillar maps to nothing.
+    const auto outside = omarchyAmbientMapBufferDamageRect({0, 0, 80, 720}, buf, 1, true, crop16x10, surf);
+    check("damage wholly left of viewport.source yields nullopt", !outside.has_value());
+
+    // Vertical crop (src.y > 0, e.g. 4:3 video on 16:9 output) must start at y=0.
+    const SOmarchyAmbientBox cropTop{0.0, 135.0, 1440.0, 810.0};
+    const auto top = omarchyAmbientMapBufferDamageRect({0, 0, 1440, 1080}, {1440, 1080}, 1, true, cropTop, {1920, 1080});
+    check("top-cropped video full damage starts at y=0 and fills 1920x1080",
+          top && top->x == 0 && top->y == 0 && top->w == 1920 && top->h == 1080);
+
+    // Buffer scale 2 with viewport.source in pre-scale coordinates.
+    const auto hidpi = omarchyAmbientMapBufferDamageRect({0, 0, 2560, 1440}, {2560, 1440}, 2, true, {100.0, 0.0, 1080.0, 720.0}, {1600, 1067});
+    check("buffer scale 2 viewport.source maps to full surface", hidpi && hidpi->x == 0 && hidpi->y == 0 && hidpi->w == 1600 && hidpi->h == 1067);
+
+    // Uncropped buffer maps directly to surface.
+    const auto uncropped = omarchyAmbientMapBufferDamageRect({0, 0, 1280, 720}, buf, 1, false, {}, surf);
+    check("uncropped full damage covers full surface", uncropped && uncropped->x == 0 && uncropped->y == 0 && uncropped->w == 1975 && uncropped->h == 1277);
+  }
+
   if (failures)
     std::printf("%d unit checks failed\n", failures);
   return failures ? 1 : 0;

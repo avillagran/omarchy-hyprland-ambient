@@ -103,6 +103,7 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/helpers/math/Math.hpp>
 #include <hyprland/src/ipc/s1/S1.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
@@ -2137,6 +2138,34 @@ static void omarchyAmbientDamageGlass(const SOmarchyAmbientView &view, const SOm
     g_pHyprRenderer->damageRegion(view.glass);
 }
 
+// Computes surface-local logical damage for a dmabuf commit without going
+// through Hyprland 0.57 CWLSurface::computeDamage, which forgets to subtract
+// viewport.source.pos() when wp_viewport.set_source crops the buffer.
+// Consumes m_current.damage and m_current.bufferDamage.
+static CRegion omarchyAmbientComputeDmabufDamage(const SP<CWLSurfaceResource> &surface, const CBox &geometry) {
+  auto &current = surface->m_current;
+  if (!current.texture)
+    return {};
+  const auto bufSize = current.bufferSize;
+  if (bufSize.x <= 0 || bufSize.y <= 0 || geometry.w <= 0 || geometry.h <= 0)
+    return {};
+  CRegion bufDamage = current.accumulateBufferDamage();
+  if (bufDamage.empty())
+    return {};
+  bufDamage.transform(Math::wlTransformToHyprutils(current.transform), bufSize.x, bufSize.y);
+  const SOmarchyAmbientSize tBuf =
+      current.transform % 2 == 1 ? SOmarchyAmbientSize{bufSize.y, bufSize.x} : SOmarchyAmbientSize{bufSize.x, bufSize.y};
+  const SOmarchyAmbientSize surfSize{geometry.w, geometry.h};
+  const SOmarchyAmbientBox vpSrc = current.viewport.hasSource ? omarchyAmbientBoxOf(current.viewport.source) : SOmarchyAmbientBox{};
+  CRegion out;
+  for (const auto &r : omarchyAmbientRects(bufDamage)) {
+    const SOmarchyAmbientBox br{double(r.x1), double(r.y1), double(r.x2 - r.x1), double(r.y2 - r.y1)};
+    if (const auto mapped = omarchyAmbientMapBufferDamageRect(br, tBuf, current.scale, current.viewport.hasSource, vpSrc, surfSize))
+      out.add(CBox{mapped->x, mapped->y, mapped->w, mapped->h});
+  }
+  return out;
+}
+
 // Before Hyprland handles a commit of an Ambient background. When the commit
 // changes nothing about the layer itself, the damage Hyprland is about to add
 // is clipped to what no opaque window hides: the commit's own damage is cut
@@ -2245,11 +2274,14 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
   g.commit.geometry = geometry;
   g.commit.clipped = true;
 
-  // A dmabuf keeps its damage until Hyprland takes it, so it is taken here
-  // and put back clipped (computeDamage consumes it). An SHM buffer was
-  // uploaded already, and its damage is left alone.
+  // A dmabuf keeps its damage until Hyprland takes it, so it is consumed here,
+  // mapped accurately through wp_viewport.source, clipped, and emitted in
+  // omarchyAmbientAfterCommit (leaving m_current damage empty so Hyprland's
+  // onCommit->damageSurface does not run its buggy un-translated viewport
+  // source crop). An SHM buffer was uploaded already, and its damage is left
+  // alone.
   if (dmabuf) {
-    CRegion damage = wlSurface->computeDamage(wlSurface->getSurfaceBoxGlobal());
+    CRegion damage = omarchyAmbientComputeDmabufDamage(surface, geometry);
     g.commit.surfaceDamage = !damage.empty();
     g.commit.damage = damage.copy().translate(pos);
     if (fast) {
@@ -2278,7 +2310,7 @@ static void omarchyAmbientBeforeCommit(SOmarchyAmbientLayerHook &hook) {
       damage = std::move(kept);
       g.commit.kept = damage.copy().translate(pos);
     }
-    surface->m_current.damage = damage;
+    surface->m_current.damage.clear();
     surface->m_current.bufferDamage.clear();
   } else {
     g.commit.synchronous = true;
@@ -2395,12 +2427,18 @@ static void omarchyAmbientAfterCommit(SOmarchyAmbientLayerHook &hook) {
     // so, the layer keeps the geometry it had.
     if (layer->m_geometry.w <= 0 && layer->m_geometry.h <= 0)
       layer->m_geometry = commit.geometry;
-    // A new buffer that came with no damage: Hyprland would have damaged the
-    // whole surface for it.
+    // Emit the viewport-accurate clipped dmabuf damage here (before commit's
+    // regions are moved into omarchyAmbientThrottleBlur), or the clip when a
+    // new buffer arrived with no damage at all.
     const auto resource = layer->m_layerSurface.lock();
     const auto surface = resource ? resource->m_surface.lock() : nullptr;
-    if (!commit.surfaceDamage && surface && surface->m_current.updated.bits.buffer && !commit.clip().empty())
+    if (!commit.synchronous && commit.surfaceDamage) {
+      const CRegion &emit = commit.keptIsDamage ? commit.damage : commit.kept;
+      if (!emit.empty())
+        g_pHyprRenderer->damageRegion(emit);
+    } else if (!commit.surfaceDamage && surface && surface->m_current.updated.bits.buffer && !commit.clip().empty()) {
       g_pHyprRenderer->damageRegion(commit.clip());
+    }
   }
 
   if (const auto monitor = commit.monitor.lock())
